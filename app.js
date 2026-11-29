@@ -144,9 +144,12 @@ const LS = {
   state: 'ws_state', hist: 'ws_hist', kb: 'ws_kb', mem: 'ws_mem',
   rules: 'ws_rules', meta: 'ws_meta',
   seenVer: 'ws_seen_ver', api: 'ws_api', models: 'ws_models_cache',
+  modelCandidate: 'ws_model_candidate',   // 云端模型偏好：待服务端清单校验后才采用
   noStream: 'ws_nostream',   // 逃生开关：置 1 则永久退回非流式（不改代码即可回滚）
   nosum: 'ws_nosum',         // 逃生开关：置 1 则关闭 S3 滚动摘要（earlier 退回旧问题清单）
   jsonBody: 'ws_jsonbody',   // 逃生开关：置 1 则请求体退回 application/json（备用）
+  guard: 'ws_sync_guard',    // 导入保护：这些域在与当前码完整合并前禁止回写
+  importTxn: 'ws_import_txn' // 导入事务标记：committing / rollback_failed
 };
 function loadLS(key, dft) {
   try { const v = JSON.parse(localStorage.getItem(key)); return v == null ? dft : v; }
@@ -165,7 +168,7 @@ const State = {
     syncCode: '', syncOn: true, model: '', digestOn: true, kbOn: true, rememberOn: true,
     curSession: '', pwMode: false,
   },
-  save() { saveLS(LS.state, this.s); },
+  save() { return saveLS(LS.state, this.s); },
 };
 
 /* 新增状态字段的补全（老用户的 state 里没有这些键，只在内存里补是隐性的）
@@ -193,24 +196,22 @@ if (typeof State.s.rememberOn !== 'boolean') { State.s.rememberOn = true; State.
 /* ===== 多会话管理 ===== */
 const Sessions = (() => {
   const MAX_SESS = 30;
-  const BUDGET = 3.2 * 1024 * 1024;   // localStorage 预算，超了从最旧会话丢，防静默写失败
+  const BUDGET = 3.2 * 1024 * 1024;   // 预算不足时拒绝新写入，不删已有会话
   let _cache = null, _cacheKey = '';
   function all() { return loadLS('ws_sessions', []); }
   function curId() { return State.s.curSession || ''; }
   function invalidate() { _cache = null; _cacheKey = ''; }
   function saveAll(list) {
-    let out = list.slice(0, MAX_SESS);
-    const keepId = curId();
-    while (out.length > 1 && JSON.stringify(out).length > BUDGET) {
-      let removed = false;
-      for (let i = out.length - 1; i >= 0; i--) {
-        if (out[i].id !== keepId) { out.splice(i, 1); removed = true; break; }
-      }
-      if (!removed) break;
+    const old = all();
+    if ((list.length > MAX_SESS && list.length > old.length)
+      || (JSON.stringify(list).length > BUDGET && JSON.stringify(list).length > JSON.stringify(old).length)) {
+      toast('对话存储已达上限：请先导出备份，再清理不需要的会话', 6000);
+      return false;
     }
-    saveLS('ws_sessions', out);
+    const ok = saveLS('ws_sessions', list);
     invalidate();
-    Sync.markDirty('hist');
+    if (ok) Sync.markDirty('hist');
+    return ok;
   }
   function cur() { return all().find(s => s.id === curId()) || null; }
   /* 带缓存的消息读取：renderMsgs 等高频路径不再每次全量 JSON.parse */
@@ -222,32 +223,54 @@ const Sessions = (() => {
     _cacheKey = id;
     return _cache;
   }
+  /* 按会话 id 取/写消息。流式回答是异步的，await 期间用户可能切走或新建会话；
+     用 id 而不是“当前会话”定位，回答才不会写进别人那里。 */
+  function msgsById(id) {
+    if (!id) return null;
+    const s = all().find((x) => x.id === id);
+    return s ? (Array.isArray(s.msgs) ? s.msgs : []) : null;
+  }
+  function putMsgsById(id, msgs, maxKeep) {
+    if (!id) return null;
+    const list = all();
+    const i = list.findIndex((s) => s.id === id);
+    if (i < 0) return null;
+    const saved = msgs.slice(-(maxKeep || 120));
+    list[i].msgs = saved;
+    list[i].ts = now();
+    if (!list[i].title) {
+      const firstQ = saved.find((m) => m.role === 'user');
+      if (firstQ) list[i].title = cleanTitle(firstQ.content);
+    }
+    if (_cacheKey === id) _cache = saved;
+    /* 正在写的会话不是“当前会话”时也必须受预算保护，否则可能被当成最旧会话删掉。 */
+    if (!saveAll(list, [id])) return null;
+    return saved;
+  }
   function ensure() {
     let c = cur();
     if (!c) {
       c = { id: uid(), title: '', ts: now(), msgs: [] };
       const list = all();
       list.unshift(c);
+      if (!saveAll(list)) return null;
       _cache = c.msgs; _cacheKey = c.id;
       State.s.curSession = c.id;
       State.save();
-      saveLS('ws_sessions', list.slice(0, MAX_SESS));
-      Sync.markDirty('hist');
     }
     return c;
   }
   function put(msgs, maxKeep) {
     const list = all();
     const i = list.findIndex(s => s.id === curId());
-    if (i < 0) { ensure(); return put(msgs, maxKeep); }
+    if (i < 0) return ensure() ? put(msgs, maxKeep) : false;
     list[i].msgs = msgs.slice(-(maxKeep || 120));
     list[i].ts = now();
     if (!list[i].title) {
       const firstQ = msgs.find(m => m.role === 'user');
       if (firstQ) list[i].title = cleanTitle(firstQ.content);
     }
-    _cache = list[i].msgs; _cacheKey = list[i].id;   // 缓存同步为落盘后的数组
-    saveAll(list);
+    return saveAll(list);
   }
   function switchTo(id) { State.s.curSession = id; State.save(); invalidate(); }
   function remove(id) {
@@ -323,10 +346,200 @@ const Sessions = (() => {
     saveAll(list);
     return true;
   }
-  return { all, cur, curMsgs, ensure, put, switchTo, remove, newOne, clearAll, curId, invalidate, rename, setPinned, exportMd, migrateTitles, setSum };
+  return { all, cur, curMsgs, msgsById, putMsgsById, ensure, put, switchTo, remove, newOne, clearAll, curId, invalidate, rename, setPinned, exportMd, migrateTitles, setSum, MAX: MAX_SESS, BUDGET };
 })();
 
-/* ===== 云端同步（照搬 vocab-flash 模式：裸 fetch + action 协议） ===== */
+/* ===== 历史会话合并（文件导入 / 云端恢复共用） =====
+   规则：同一 id 时，消息序列互为前缀就保留更长的一份（超集不因 ts 更旧而丢）；
+   真正分叉则保留本机，另一份另存「备份副本」。副本 id 由原 id + 内容指纹确定性派生，
+   同一文件重复导入不会越堆越多。ts 只用于排序，不用来决定谁该丢。
+   纯计算、不写盘；容量由调用方决定接受还是拒绝。 */
+const HistMerge = (() => {
+  const msgKey = (m) => String((m && m.role) || '') + '\u0000' + String((m && m.content) || '');
+  const msgsOf = (s) => (Array.isArray(s && s.msgs) ? s.msgs : []);
+  function isPrefix(a, b) {
+    if (a.length > b.length) return false;
+    for (let i = 0; i < a.length; i++) if (msgKey(a[i]) !== msgKey(b[i])) return false;
+    return true;
+  }
+  function sameMsgs(a, b) { return a.length === b.length && isPrefix(a, b); }
+  function fingerprint(msgs) {
+    let h = 5381;
+    for (const m of (msgs || [])) {
+      const s = msgKey(m);
+      for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0;
+    }
+    return (h >>> 0).toString(36);
+  }
+  const clone = (x) => JSON.parse(JSON.stringify(x));
+  function safeBase(id) {
+    return String(id || 's').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 60) || 's';
+  }
+  function copyId(id, msgs) { return safeBase(id) + '-bk-' + fingerprint(msgs); }
+  function validMsgs(msgs) {
+    if (!Array.isArray(msgs)) return [];
+    return msgs.filter((m) => m && typeof m === 'object' && typeof m.content === 'string');
+  }
+  function normalizeSession(raw, index) {
+    if (!raw || typeof raw !== 'object') return null;
+    const msgs = validMsgs(raw.msgs);
+    if (!msgs.length) return null;
+    const first = msgs.find((m) => m.role === 'user');
+    const id = (typeof raw.id === 'string' && raw.id)
+      ? raw.id
+      : ('imp-' + fingerprint([{ role: 'user', content: String((first && first.content) || ('#' + index)) }]));
+    return { ...clone(raw), id, msgs, ts: Number(raw.ts) || 0 };
+  }
+  /* 本机是前缀、另一份更长：消息用长的，本机标题/置顶优先，ts 取大 */
+  function takeMeta(local, inc) {
+    const out = clone(inc);
+    if (local) {
+      if (local.title) out.title = local.title;
+      if (local.pinned !== undefined) out.pinned = !!local.pinned;
+      if (local.sum && !out.sum) out.sum = local.sum;
+      out.ts = Math.max(Number(local.ts) || 0, Number(inc.ts) || 0);
+    }
+    return out;
+  }
+  function put(map, inc, stats) {
+    const id = String(inc.id);
+    const old = map.get(id);
+    if (!old) { map.set(id, clone(inc)); stats.added++; return 'added'; }
+    const lm = msgsOf(old), im = msgsOf(inc);
+    if (sameMsgs(lm, im)) {
+      /* 内容相同只补元数据；绝不按 ts 覆盖消息，重复导入保持幂等 */
+      let next = old, changed = false;
+      if (!next.title && inc.title) { next = { ...next, title: inc.title }; changed = true; }
+      if (inc.pinned && !next.pinned) { next = { ...next, pinned: true }; changed = true; }
+      if (!next.sum && inc.sum) { next = { ...next, sum: inc.sum }; changed = true; }
+      if (changed) { map.set(id, next); stats.updated++; return 'updated'; }
+      stats.skipped++; return 'same';
+    }
+    if (isPrefix(lm, im)) {
+      map.set(id, takeMeta(old, inc));
+      stats.updated++;
+      return 'updated';
+    }
+    if (isPrefix(im, lm)) { stats.skipped++; return 'same'; }
+    /* 真正分叉：本机保留，另一份存确定性副本；副本已存在同内容则跳过 */
+    const cid = copyId(id, im);
+    const exist = map.get(cid);
+    if (exist) {
+      if (sameMsgs(msgsOf(exist), im)) { stats.skipped++; return 'same'; }
+      stats.conflicts++;
+      return 'conflict';
+    }
+    const copy = takeMeta(null, inc);
+    copy.id = cid;
+    copy.title = String(inc.title || '对话');
+    if (!/（备份副本）$/.test(copy.title)) copy.title += '（备份副本）';
+    copy.pinned = false;
+    delete copy.sum;             // 摘要与原会话的消息下标绑定，副本不继承
+    map.set(cid, copy);
+    stats.copied++;
+    return 'copied';
+  }
+  function plan(localList, incomingList, opts) {
+    const o = opts || {};
+    const stats = { added: 0, updated: 0, copied: 0, skipped: 0, conflicts: 0, invalid: 0 };
+    const map = new Map();
+    for (const s of (localList || [])) {
+      if (s && typeof s === 'object' && typeof s.id === 'string' && s.id) map.set(s.id, clone(s));
+    }
+    for (let i = 0; i < (incomingList || []).length; i++) {
+      const inc = normalizeSession(incomingList[i], i);
+      if (!inc) { stats.invalid++; continue; }
+      put(map, inc, stats);
+    }
+    const list = Array.from(map.values()).sort((a, b) =>
+      (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0)
+      || (Number(b.ts) || 0) - (Number(a.ts) || 0));
+    const chars = JSON.stringify(list).length;
+    const max = o.maxSess || 30;
+    const budget = o.budget || (3.2 * 1024 * 1024);
+    const fresh = stats.added + stats.copied;
+    /* 新增会话才受 30 条上限约束；超集更新只可能撑大预算，所以预算档也把 updated 算进来。 */
+    const capCount = fresh > 0 && list.length > max;
+    const capBudget = (fresh + stats.updated) > 0 && chars > budget;
+    const cap = capCount || capBudget;
+    return {
+      list, ...stats, chars, count: list.length,
+      changed: (stats.added + stats.updated + stats.copied) > 0,
+      capFailed: cap,
+      capReason: cap
+        ? ('会话将达 ' + list.length + ' 个 / ' + Math.round(chars / 1024) + 'KB（上限 '
+          + max + ' 个 / ' + Math.round(budget / 1024) + 'KB）')
+        : '',
+    };
+  }
+  return { plan, fingerprint, copyId, isPrefix, sameMsgs, normalizeSession, validMsgs };
+})();
+
+/* ===== 知识库 / 法则去重合并（文件导入 / 云端恢复共用） ===== */
+const ItemMerge = (() => {
+  const kbFp = (e) => String((e && e.title) || '').trim() + '\u0000' + String((e && e.content) || '').trim();
+  function kb(local, incoming, max) {
+    const out = (local || []).filter((e) => e && typeof e === 'object');
+    const byId = new Map(out.map((e) => [String(e.id), e]));
+    const seen = new Set(out.map(kbFp));
+    const stats = { added: 0, skipped: 0, conflicts: 0, invalid: 0 };
+    for (const raw of (incoming || [])) {
+      if (!raw || typeof raw !== 'object') { stats.invalid++; continue; }
+      const title = String(raw.title || '').trim().slice(0, 60);
+      const content = String(raw.content || '').trim().slice(0, 1200);
+      if (!title || !content) { stats.invalid++; continue; }
+      const e = {
+        id: String(raw.id || uid()), title, content,
+        tags: (Array.isArray(raw.tags) ? raw.tags : []).map((t) => String(t).slice(0, 12)).slice(0, 4),
+        src: raw.src || 'auto', ts: Number(raw.ts) || now(),
+      };
+      if (byId.has(e.id)) {
+        if (kbFp(byId.get(e.id)) === kbFp(e)) { stats.skipped++; continue; }
+        /* 同 id 内容不同：本机保留，另一份另存「云端版本」副本（与对话分叉同策略，不赌哪份该丢）。
+           幂等：已有同内容副本就不再重复加。 */
+        const content = e.content;
+        const hasCopy = out.some((x) => String(x.id) !== e.id && String(x.content) === content
+          && /（云端版本）$/.test(String(x.title)));
+        if (hasCopy) { stats.skipped++; continue; }
+        const copy = { ...e, id: uid(), title: (e.title + '（云端版本）').slice(0, 60) };
+        out.unshift(copy);
+        byId.set(copy.id, copy);
+        seen.add(kbFp(copy));
+        stats.copied = (stats.copied || 0) + 1;
+        continue;
+      }
+      if (seen.has(kbFp(e))) { stats.skipped++; continue; }   // 同内容不同 id：不重复
+      out.unshift(e);
+      byId.set(e.id, e);
+      seen.add(kbFp(e));
+      stats.added++;
+    }
+    return { list: out, ...stats, capFailed: (stats.added + (stats.copied || 0)) > 0 && out.length > (max || 500) };
+  }
+  function rules(local, incoming, max) {
+    const norm = (r) => {
+      const text = String((r && typeof r === 'object' ? r.text : r) || '').trim().slice(0, 120);
+      if (!text) return null;
+      return typeof r === 'object'
+        ? { id: String(r.id || uid()), text, src: r.src || 'fb', ts: Number(r.ts) || now() }
+        : { id: uid(), text, src: 'fb', ts: now() };
+    };
+    const out = (local || []).map(norm).filter(Boolean);
+    const texts = new Set(out.map((r) => r.text));
+    const stats = { added: 0, skipped: 0, invalid: 0 };
+    for (const raw of (incoming || [])) {
+      const r = norm(raw);
+      if (!r) { stats.invalid++; continue; }
+      if (texts.has(r.text)) { stats.skipped++; continue; }
+      if (out.some((x) => x.id === r.id)) r.id = uid();
+      out.unshift(r);
+      texts.add(r.text);
+      stats.added++;
+    }
+    return { list: out, ...stats, capFailed: stats.added > 0 && out.length > (max || 40) };
+  }
+  return { kb, rules };
+})();
 const API_DEFAULT = 'https://qinfweihe1-d5gxpjjli9f8f238b.service.tcloudbase.com/wsapi';
 /* 流式接口（方案 A）：独立的 HTTP 云函数 wsstream，只承接 ai.chat 的 SSE 流式输出。
    实测两个默认域名（service / 网关 app.<env>.<region>.app）都能路由本路径，
@@ -383,6 +596,7 @@ function utf8Len(s) {
   return n;
 }
 
+/* ===== 云端同步（照搬 vocab-flash 模式：裸 fetch + action 协议） ===== */
 const Sync = (() => {
   const api = () => (localStorage.getItem(LS.api) || API_DEFAULT).trim() || API_DEFAULT;
   const streamApi = () => streamApiOf(api());
@@ -664,7 +878,9 @@ const Sync = (() => {
       const { model, digestOn, kbOn, rememberOn } = State.s;
       const data = { model, digestOn, kbOn, rememberOn, ts: now() };
       const s = JSON.stringify(data);
-      return { data, s, bytes: utf8Len(s), truncated: false };
+      /* 签名不能带 ts：否则每次启动都判定“有改动”，30 秒后无条件重传 settings。 */
+      const sig = JSON.stringify({ model, digestOn, kbOn, rememberOn });
+      return { data, s, sig, bytes: utf8Len(s), truncated: false };
     }
     return { data: null, s: 'null', bytes: 4, truncated: false };
   }
@@ -672,47 +888,190 @@ const Sync = (() => {
   const hashes = loadLS('ws_sync_hashes', {});
   const shardHashes = loadLS('ws_sync_shard_hashes', {});   // 分片级比对：没变的片不重发
   const dirty = new Set();
+  /* 云端出现本地没有的更新时，暂停该域的自动回写，等用户手动“从云端恢复”合并。
+     否则启动补传会用本机旧快照整域覆盖另一台设备刚备份的新对话。 */
+  const hold = new Set();
+  /* 导入保护（2026-11-29）：文件导入的内容在与「当前同步码」完整合并之前禁止回写云端。
+     存 localStorage，跟数据走、不跟码走 —— 重启、换码、force、自动备份都不能绕过。
+     只有 restore() 拿到 strict complete 且当前码合并写盘全部成功才清空。 */
+  const guard = new Set((loadLS(LS.guard, []) || []).filter((d) => DOMAINS.includes(d)));
+  function saveGuard() {
+    const arr = Array.from(guard);
+    if (!saveLS(LS.guard, arr)) return false;
+    try { return JSON.stringify(loadLS(LS.guard, null)) === JSON.stringify(arr); }
+    catch (e) { return false; }
+  }
+  function protect(doms) {
+    let ch = false;
+    for (const d of (doms && doms.length ? doms : DOMAINS)) {
+      if (DOMAINS.includes(d) && !guard.has(d)) { guard.add(d); ch = true; }
+    }
+    return ch ? saveGuard() : true;      // 必须落盘并读回验证，调用方才能当“已保护”
+  }
+  function guardedDomains() { return Array.from(guard); }
+  function guardRaw() { try { return localStorage.getItem(LS.guard); } catch (e) { return null; } }
+  /* 回滚时把保护恢复原样：内存与存储都要回到导入前，写后读回验证。 */
+  function restoreGuard(raw) {
+    guard.clear();
+    if (raw != null) {
+      try {
+        const arr = JSON.parse(raw);
+        if (Array.isArray(arr)) for (const d of arr) if (DOMAINS.includes(d)) guard.add(d);
+      } catch (e) { /* 坏值就当空 */ }
+    }
+    try {
+      if (raw == null) localStorage.removeItem(LS.guard);
+      else localStorage.setItem(LS.guard, raw);
+    } catch (e) { return false; }
+    try {
+      const nowRaw = localStorage.getItem(LS.guard);
+      return (raw == null ? null : raw) === (nowRaw == null ? null : nowRaw);
+    } catch (e) { return false; }
+  }
+  function releaseProtection() {
+    const prevG = Array.from(guard), prevH = Array.from(hold);
+    guard.clear(); hold.clear();
+    if (saveGuard()) return true;
+    /* 落盘失败：保守恢复内存与存储里的保护，绝不放行 */
+    for (const d of prevG) guard.add(d);
+    for (const d of prevH) hold.add(d);
+    saveLS(LS.guard, prevG);
+    return false;
+  }
+  /* 导入/恢复事务标记：写盘前 committing → 成功写 done 再删；
+     写失败且回滚也未证实 → rollback_failed 保留。每一步都读回验证。 */
+  function pendingImportTxn() {
+    const t = loadLS(LS.importTxn, null);
+    return (t && typeof t === 'object' && t.status !== 'done') ? t : null;
+  }
+  function beginImportTxn(doms, kind) {
+    bumpEpoch();                       // 让在途的 init/restore 响应作废
+    const t = { v: 1, at: now(), status: 'committing', kind: kind || 'import', doms: doms || [] };
+    if (!saveLS(LS.importTxn, t)) return false;
+    const back = loadLS(LS.importTxn, null);
+    return !!(back && back.status === 'committing' && back.kind === t.kind);
+  }
+  function finishImportTxn() {
+    const t = loadLS(LS.importTxn, null);
+    if (t) {
+      if (!saveLS(LS.importTxn, { ...t, status: 'done', at: now() })) return false;
+      const back = loadLS(LS.importTxn, null);
+      if (!back || back.status !== 'done') return false;
+    }
+    try { localStorage.removeItem(LS.importTxn); } catch (e) { /* 尽力；done 标记不会再挡路 */ }
+    return true;
+  }
+  function failImportTxn(kind) {
+    const old = loadLS(LS.importTxn, null) || {};
+    const t = { ...old, v: 1, at: old.at || now(), status: 'rollback_failed',
+      kind: old.kind || kind || 'import' };
+    if (!saveLS(LS.importTxn, t)) return false;
+    const back = loadLS(LS.importTxn, null);
+    return !!(back && back.status === 'rollback_failed');
+  }
+  function confirmUnfinishedImport() {
+    const t = pendingImportTxn();
+    if (!t) return true;
+    /* 用户显式确认：半次导入/恢复的数据就是他想要的。先确保保护落盘，再清事务标记；
+       保护没写成或标记没清掉都要如实返回失败，绝不“假确认”。 */
+    if (!protect(t.doms && t.doms.length ? t.doms : DOMAINS)) {
+      setSyncState('确认失败：本机存储已满，保护没有落盘；请先导出备份并清理');
+      return false;
+    }
+    if (!finishImportTxn()) {
+      setSyncState('确认失败：事务标记没有清除；请先导出备份后重试');
+      return false;
+    }
+    setSyncState('已确认当前数据；备份仍暂停，请到「从云端恢复」完整合并一次');
+    return true;
+  }
   let pushTimer = null, pushing = false, lastState = '', lastErr = '';
+  /* 同一页内导入/恢复的“代”号：任何在途的 init/restore 响应回来时若代已变，
+     说明期间发生了导入或另一次恢复，旧响应必须丢弃，不能覆盖刚导入的内容。 */
+  let dataEpoch = 0;
+  const epoch = () => dataEpoch;
+  const bumpEpoch = () => (++dataEpoch);
 
   function djb2(str) {
     let h = 5381;
     for (let i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) | 0;
     return (h >>> 0).toString(36);
   }
+  /* 备份签名必须覆盖分片内容。只哈希清单（ids/cur）会漏掉“同一会话新增消息”：
+     清单没变 → 整域被跳过 → 云端永远停在第一次分片时的内容。 */
+  function packSignature(pack) {
+    const base = pack.sig != null ? pack.sig : pack.s;
+    const parts = (pack.shards || []).map((sh) => sh.id + ':' + djb2(sh.s));
+    return djb2(base + '|' + parts.join('|'));
+  }
+  /* 哈希必须跟同步码绑定：换口令/换码后仍沿用旧码的“已同步”记录，
+     会导致某个上次失败过的域在新码里永远不再上传。 */
+  function alignHashCode() {
+    const code = State.s.syncCode || '';
+    if (hashes.__code === code && shardHashes.__code === code) return;
+    for (const k of Object.keys(hashes)) delete hashes[k];
+    for (const k of Object.keys(shardHashes)) delete shardHashes[k];
+    hashes.__code = code;
+    shardHashes.__code = code;
+    saveLS('ws_sync_hashes', hashes);
+    saveLS('ws_sync_shard_hashes', shardHashes);
+  }
 
   function markDirty(...doms) {
     if (!State.s.syncOn || !State.s.syncCode) return;
-    for (const d of (doms.length ? doms : DOMAINS)) dirty.add(d);
+    if (pendingImportTxn()) return;          // 半次导入未确认：一个域都不排
+    let queued = false;
+    for (const d of (doms.length ? doms : DOMAINS)) {
+      if (!DOMAINS.includes(d)) continue;
+      if (guard.has(d) || hold.has(d)) continue;
+      dirty.add(d); queued = true;
+    }
+    if (!queued) return;
     clearTimeout(pushTimer);
     pushTimer = setTimeout(pushAll, PUSH_DELAY);
   }
 
   async function pushAll(force) {
     if (!State.s.syncOn || !State.s.syncCode) return false;
+    if (pendingImportTxn()) {
+      lastErr = '上次导入/恢复未完成：为防半份数据覆盖云端，已暂停备份；请先导出备份并确认当前数据';
+      setSyncState(lastErr);
+      return false;
+    }
     if (pushing) return false;
+    alignHashCode();
     pushing = true;
-    const failed = [], trimmed = [];
+    const failed = [], trimmed = [], skipped = [];
     let firstErr = '';
+    /* 保护检查必须放在每个 await 之前：导入/恢复可能在任何一次网络等待期间发生，
+       在途的 pushAll 不能把刚被保护的数据带上去。 */
+    const blocked = (d) => pendingImportTxn() || guard.has(d) || hold.has(d);
     try {
       for (const d of DOMAINS) {
         if (!force && !dirty.has(d)) continue;
+        if (blocked(d)) { skipped.push(d); continue; }
         /* C 项①：每个域**独立结算**。
            原先任一域抛错就整个 catch 退出 —— 一个超限的 hist 会把
            mem/settings/rules/kb 一起带下水（实测后果：界面 9 条法则，云端只有 1 条）。 */
         try {
           let pack = snapshot(d);
-          if (!force && hashes[d] === djb2(pack.s)) { dirty.delete(d); continue; }
+          if (blocked(d)) { skipped.push(d); continue; }
+          if (!force && hashes[d] === packSignature(pack)) { dirty.delete(d); continue; }
           /* B 项：分片域（hist / kb）先逐片上传（跳过未变的），最后才写清单 ——
              顺序反过来会出现「清单已指向一个还没写上的片」。 */
           if (pack.mode === 'sharded') {
+            let stop = false;
             for (const sh of pack.shards) {
+              if (blocked(d)) { stop = true; break; }
               const key = d + '#' + sh.id;   // 带上域名：hist 与 kb 的片号不会互相覆盖
               const h = djb2(sh.s);
               if (!force && shardHashes[key] === h) continue;
               await request('state.put', { domain: key, data: sh.data });
               shardHashes[key] = h;
             }
+            if (stop) { skipped.push(d); continue; }
           }
+          if (blocked(d)) { skipped.push(d); continue; }
           try {
             await request('state.put', { domain: d, data: pack.data });
           } catch (e) {
@@ -724,12 +1083,14 @@ const Sync = (() => {
             if (!e.network || pack.bytes <= 100 * 1024) throw e;
             const small = snapshot(d, { maxChars: DOMAIN_CHAR_CAP, maxBytes: DOMAIN_BYTE_CAP_SAFE });
             if (small.bytes >= pack.bytes) throw e;   // 裁不小 → 不是包体问题，别瞎猜
+            if (blocked(d)) { skipped.push(d); continue; }
             await request('state.put', { domain: d, data: small.data });
             pack = small;
           }
-          hashes[d] = djb2(pack.s);
+          hashes[d] = packSignature(pack);
           if (pack.truncated) trimmed.push(d);
           dirty.delete(d);
+          hold.delete(d);       // 该域已成功上传（含手动恢复后的合并结果），恢复自动备份
         } catch (e) {
           failed.push(d);                              // 该域留着 dirty，下次重试
           /* 带上域名：否则用户只看到一句「单域数据超上限」，不知道是哪个域、该去清哪里 */
@@ -742,6 +1103,16 @@ const Sync = (() => {
         lastErr = firstErr;
         setSyncState('备份未完成：' + firstErr
           + (failed.length > 1 ? ('（另有 ' + failed.slice(1).join('/') + ' 也失败）') : ''));
+        return false;
+      }
+      if (skipped.length) {
+        if (pendingImportTxn()) {
+          lastErr = '上次导入/恢复未完成：为防半份数据覆盖云端，已暂停备份；请先导出备份并确认当前数据';
+        } else {
+          lastErr = '有导入的数据待与云端合并（' + skipped.join('/')
+            + '），已暂停回写；请先在「我的 → 从云端恢复」完整合并一次';
+        }
+        setSyncState('已暂停备份：' + skipped.join('/') + ' 待合并');
         return false;
       }
       lastErr = '';
@@ -758,25 +1129,18 @@ const Sync = (() => {
      返回 { changed, added } —— changed = 本机数据是否真的被改动；added = 新增条目数。
      为什么不再返回裸 boolean：恢复完成的提示原先说「取回 N 类数据」，而 settings 域原本恒为
      true、kb 域也恒为 true，于是「4 类数据」可能对应「其实一条新数据都没有」，严重误导用户。 */
-  function merge(domain, cloud, force) {
+  function merge(domain, cloud, force, strict) {
     const NONE = { changed: false, added: 0 };
     if (cloud == null) return NONE;
     if (domain === 'kb') {
-      const local = loadLS(LS.kb, []);
-      const map = new Map(local.map(e => [e.id, e]));
-      let added = 0, updated = 0;
-      for (const e of (cloud || [])) {
-        const old = map.get(e.id);
-        if (!old) { added++; map.set(e.id, e); continue; }
-        if ((e.ts || 0) >= (old.ts || 0)) {
-          if (JSON.stringify(old) !== JSON.stringify(e)) updated++;   // 同 id 内容变新也算「有变化」
-          map.set(e.id, e);
-        }
-      }
-      const merged = Array.from(map.values()).sort((a, b) => (b.ts || 0) - (a.ts || 0)).slice(0, 500);
+      /* 同 id 不同版本两边都留（另存云端版本副本）；超过 500 条拒绝本次合并，不静默裁剪。 */
+      const r = ItemMerge.kb(loadLS(LS.kb, []), cloud || [], 500);
+      if (r.capFailed) return { changed: false, added: 0, capFailed: true };
+      const n = r.added + (r.copied || 0);
+      if (!n) return NONE;
       /* 写盘失败（本地存储满）绝不能算成功 —— 否则界面报「新增 N」，实际一条没落盘 */
-      if (!saveLS(LS.kb, merged)) return { changed: false, added: 0, saveFailed: true };
-      return { changed: (added + updated) > 0, added, updated };
+      if (!saveLS(LS.kb, r.list)) return { changed: false, added: 0, saveFailed: true };
+      return { changed: true, added: n, updated: 0 };
     }
     if (domain === 'hist') {
       /* 兼容两种云端格式：
@@ -793,31 +1157,25 @@ const Sync = (() => {
         }];
       }
       if (!cloudSessions || !cloudSessions.length) return NONE;
+      /* 自动同步路径：本地有数据就不动（防覆盖）；手动 restore 才走并集。 */
+      if (!force && loadLS('ws_sessions', []).length) return NONE;
       const local = loadLS('ws_sessions', []);
-      if (!local.length) {
-        if (!saveLS('ws_sessions', cloudSessions)) return { changed: false, added: 0, saveFailed: true };
-        Sessions.invalidate();
-        State.s.curSession = (cloud && cloud.cur) || cloudSessions[0].id;
-        State.save();
-        return { changed: true, added: cloudSessions.length, updated: 0 };
+      const plan = HistMerge.plan(local, cloudSessions, {
+        maxSess: Sessions.MAX || 30,
+        budget: Sessions.BUDGET || (3.2 * 1024 * 1024),
+      });
+      if (strict && plan.conflicts) return { ...NONE, conflict: true };
+      if (plan.capFailed) return { changed: false, added: 0, capFailed: true, capReason: plan.capReason };
+      if (!plan.changed) return NONE;
+      if (!saveLS('ws_sessions', plan.list)) return { changed: false, added: 0, saveFailed: true };
+      Sessions.invalidate();
+      const ids = new Set(plan.list.map((s) => s.id));
+      const cloudCur = (cloud && cloud.cur) || '';
+      if (!State.s.curSession || !ids.has(State.s.curSession)) {
+        State.s.curSession = (cloudCur && ids.has(cloudCur)) ? cloudCur : ((plan.list[0] && plan.list[0].id) || '');
+        if (!State.save()) return { changed: false, added: 0, saveFailed: true };
       }
-      if (force) {
-        // 手动「从云端恢复」：并集合并（同 id 取新），本地会话保留不丢
-        const map = new Map(local.map(s => [s.id, s]));
-        let added = 0, updated = 0;
-        for (const s of cloudSessions) {
-          const old = map.get(s.id);
-          if (!old) added++;
-          else if ((s.ts || 0) > (old.ts || 0)) updated++;
-          if (!old || (s.ts || 0) > (old.ts || 0)) map.set(s.id, s);
-        }
-        const merged = Array.from(map.values()).sort((a, b) => (b.ts || 0) - (a.ts || 0)).slice(0, 30);
-        if (!saveLS('ws_sessions', merged)) return { changed: false, added: 0, saveFailed: true };
-        Sessions.invalidate();
-        if (!State.s.curSession) { State.s.curSession = (merged[0] && merged[0].id) || ''; State.save(); }
-        return { changed: (added + updated) > 0, added, updated };
-      }
-      return NONE;   // 自动同步路径：本地有数据就不动（防覆盖）
+      return { changed: true, added: plan.added + plan.copied, updated: plan.updated };
     }
     if (domain === 'mem') {
       const local = loadLS(LS.mem, { profile: '', ts: 0 });
@@ -829,34 +1187,31 @@ const Sync = (() => {
       return NONE;
     }
     if (domain === 'rules') {
+      /* 按文本去重；超过 40 条拒绝本次合并，不再 slice(0,40) 静默丢。 */
       const local = loadLS(LS.rules, []);
       const cloudArr = Array.isArray(cloud) ? cloud : [];
-      if (!local.length && cloudArr.length) {
-        if (!saveLS(LS.rules, cloudArr)) return { changed: false, added: 0, saveFailed: true };
-        return { changed: true, added: cloudArr.length };
-      }
-      if (force && cloudArr.length) {
-        const seen = new Set(local.map(r => r && r.text));
-        const fresh = cloudArr.filter(r => r && r.text && !seen.has(r.text));
-        if (fresh.length) {
-          if (!saveLS(LS.rules, local.concat(fresh).slice(0, 40))) return { changed: false, added: 0, saveFailed: true };
-          return { changed: true, added: fresh.length };
-        }
-      }
-      return NONE;
+      if (!force && local.length) return NONE;
+      if (!cloudArr.length) return NONE;
+      const r = ItemMerge.rules(local, cloudArr, 40);
+      if (r.capFailed) return { changed: false, added: 0, capFailed: true };
+      if (!r.added) return NONE;
+      if (!saveLS(LS.rules, r.list)) return { changed: false, added: 0, saveFailed: true };
+      return { changed: true, added: r.added };
     }
     if (domain === 'settings') {
       /* 注意：不要无条件返回 changed=true —— 那会让「恢复完成」虚报一类数据。 */
       let ch = false;
       /* 云端 settings 里可能存着已下线的模型名。若本地模型清单已知且不含它，
          就不采用 —— 否则启动时会把旧模型「复活」回来，与 refreshModels 的迁移打架。 */
-      const known = loadLS(LS.models, []).map(m => m && m.id);
-      const cloudOk = cloud && cloud.model && (known.length ? known.indexOf(cloud.model) >= 0 : true);
-      if (cloudOk && !State.s.model) { State.s.model = cloud.model; ch = true; }
+      /* 云端模型名只当“候选偏好”，不直接采用。必须等 refreshModels 拿到服务端权威清单后
+         再校验，既不会复活旧 Gemini，也能让全新设备保留另一台设备选的 Astra。 */
+      if (cloud && cloud.model) {
+        if (!saveLS(LS.modelCandidate, String(cloud.model))) return { changed: false, added: 0, saveFailed: true };
+      }
       if (typeof cloud.digestOn === 'boolean' && State.s.digestOn !== cloud.digestOn) { State.s.digestOn = cloud.digestOn; ch = true; }
       if (typeof cloud.kbOn === 'boolean' && State.s.kbOn !== cloud.kbOn) { State.s.kbOn = cloud.kbOn; ch = true; }
       if (typeof cloud.rememberOn === 'boolean' && State.s.rememberOn !== cloud.rememberOn) { State.s.rememberOn = cloud.rememberOn; ch = true; }
-      if (ch) State.save();
+      if (ch && !State.save()) return { changed: false, added: 0, saveFailed: true };
       return { changed: ch, added: 0 };
     }
     return NONE;
@@ -874,14 +1229,115 @@ const Sync = (() => {
       e.code = 'BAD_CODE';
       throw e;
     }
-    const j = await request('state.get', { domain: 'ALL', code: target });
+    /* 半次导入未确认时连云端恢复也拒绝：本机可能是半份数据，合并只会把水搅浑。 */
+    if (pendingImportTxn()) {
+      const e = new Error('上次导入/恢复未完成：请先导出备份并确认当前数据，再恢复云端');
+      e.code = 'IMPORT_TXN';
+      throw e;
+    }
+    const currentCode = String(State.s.syncCode || '').toUpperCase();
+    /* 有导入保护时拒绝跨码：本机还没和当前码的云端完整对齐，混入另一个码会让基准更乱。 */
+    if (guard.size && currentCode && target !== currentCode) {
+      const e = new Error('有导入的数据尚未与当前同步码合并：此时不能从另一个同步码恢复。'
+        + '请先用当前码「从云端恢复」，或先导出备份并确认当前数据');
+      e.code = 'CROSS_CODE';
+      throw e;
+    }
+    /* 只有“有保护”的恢复才走严格读取；普通恢复保持旧行为，不把旧流程一刀切。
+       严格恢复必须确认 strict===true、complete===true、五个域都出现在响应里。 */
+    const strictRead = guard.size > 0;
+    const payload = { domain: 'ALL', code: target };
+    if (strictRead) payload.strict = true;
+    const ep = bumpEpoch();              // 本次恢复的“代”；期间有导入/另一恢复则作废
+    const j = await request('state.get', payload);
+    if (ep !== epoch()) {
+      const e = new Error('读取云端期间发生了导入或另一次恢复：本轮恢复已取消，本机没有改动');
+      e.code = 'STALE';
+      throw e;
+    }
+    const has = (d) => !!(j && Object.prototype.hasOwnProperty.call(j, d));
+    const missing = DOMAINS.filter((d) => !has(d));
+    const claimed = !!(j && j.complete === true);
+    const complete = !!(strictRead && claimed && j.strict === true && missing.length === 0);
+    if (strictRead && !complete) {
+      const why = (claimed && missing.length)
+        ? ('云端声明 complete 但缺少数据域（' + missing.join('/') + '）')
+        : '云端没有返回 strict/complete 完整标志（旧版服务或分片缺失）';
+      const e = new Error(why + '；为避免把半份数据当成完整备份，本次没有合并，导入保护继续保留');
+      e.code = 'INCOMPLETE';
+      throw e;
+    }
+    /* 本机还没有码时，恢复完成后调用方会接管目标码 —— 目标就是“当前码” */
+    const isCurrent = !currentCode || target === currentCode;
+
+    /* 合并前快照：任一域写失败就整体回滚到写前状态，绝不留“半个并集”。 */
+    const snapKeys = ['ws_sessions', LS.kb, LS.rules, LS.mem, LS.state, LS.modelCandidate];
+    const snap = new Map(snapKeys.map((k) => [k, localStorage.getItem(k)]));
+    const snapState = JSON.parse(JSON.stringify(State.s));
+    const rollbackAll = () => {
+      let ok = true;
+      for (const k of snapKeys) {
+        const before = snap.get(k);
+        let cur = null;
+        try { cur = localStorage.getItem(k); } catch (e2) { ok = false; }
+        if (cur === before) continue;                 // 没动过的键不碰
+        try {
+          if (before == null) localStorage.removeItem(k);
+          else localStorage.setItem(k, before);
+        } catch (e2) { ok = false; }
+        try {
+          if (localStorage.getItem(k) !== (before == null ? null : before)) ok = false;
+        } catch (e2) { ok = false; }
+      }
+      State.s = snapState;
+      Sessions.invalidate();
+      return ok;
+    };
+
     const added = { hist: 0, kb: 0, rules: 0, mem: 0, settings: 0 };
-    let classes = 0, saveFailed = false;
+    /* 有保护的恢复写事务标记：中途异常/写失败回滚失败时，重启也会被挡住。
+       普通恢复保持旧行为，不加标记。 */
+    let txnStarted = false;
+    if (strictRead) {
+      if (!beginImportTxn(DOMAINS, 'restore')) {
+        const e = new Error('本机存储已满，无法记录恢复事务标记；本次恢复没有开始');
+        e.code = 'STORAGE';
+        throw e;
+      }
+      txnStarted = true;
+    }
+    let classes = 0, saveFailed = false, capFailed = false, capReason = '', conflict = '';
     for (const d of DOMAINS) {                 // 手动恢复：强制合并
-      const r = merge(d, j[d], true);
+      const r = merge(d, j[d], true, strictRead);
+      if (r.conflict) { conflict = d; break; }
       if (r.saveFailed) saveFailed = true;
+      if (r.capFailed) { capFailed = true; if (!capReason) capReason = d; }
       if (r.changed) classes++;
       added[d] += r.added;
+    }
+    let rolledBack = false, rollbackFailed = false, txnStuck = false, markerFailed = false;
+    /* 解除保护的条件（缺一不可）：当前码 + strict complete + 合并写盘全部成功。 */
+    const releaseWanted = complete && isCurrent && !saveFailed && !capFailed && !conflict;
+    let guardReleased = false;
+    if (saveFailed || capFailed || conflict) {
+      rolledBack = rollbackAll();
+      rollbackFailed = !rolledBack;
+      if (rollbackFailed) {
+        /* 回滚也没证实：事务标记必须保留（比只加普通 guard 更硬）；标记都写不进才退回 guard。 */
+        markerFailed = !failImportTxn('restore');
+        if (markerFailed) protect(DOMAINS);
+      } else if (txnStarted) {
+        txnStuck = !finishImportTxn();
+      }
+      classes = 0;
+      for (const d of DOMAINS) added[d] = 0;
+    } else {
+      /* 成功：先写 done 并验证事务收尾，再解保护；收尾失败就不解。 */
+      if (txnStarted) txnStuck = !finishImportTxn();
+      if (!txnStuck) {
+        if (releaseWanted) guardReleased = releaseProtection();
+        else if (!strictRead) hold.clear();   // 普通恢复保持旧行为
+      }
     }
     const total = added.hist + added.kb + added.rules;
     /* 云端这个码里到底有多少东西 —— 用来区分「账户为空」和「数据早已在本机」 */
@@ -910,17 +1366,36 @@ const Sync = (() => {
     } catch (e) { /* 读不到不影响恢复本身 */ }
     return {
       classes, added, total,
-      changed: (total > 0 || classes > 0) && !saveFailed,
-      saveFailed,
-      sameAsMine: target === String(State.s.syncCode || '').toUpperCase(),
+      changed: !saveFailed && !capFailed && !conflict && (total > 0 || classes > 0),
+      saveFailed, capFailed, capReason, conflict, rolledBack, rollbackFailed,
+      txnStuck, markerFailed,
+      releaseFailed: !!(releaseWanted && !guardReleased && !txnStuck),
+      complete, strictRead, guardReleased,
+      sameAsMine: isCurrent,
       topId, src, loc,
     };
   }
 
   async function ensureCode() {
     if (State.s.syncCode) return State.s.syncCode;
+    if (pendingImportTxn()) {                 // 半次导入：不向云端写任何身份
+      setSyncState('上次导入/恢复未完成：暂不创建/写入云端身份');
+      return '';
+    }
     try {
+      const ep = epoch();
       const j = await request('init');
+      if (ep !== epoch()) {
+        setSyncState('检测到导入/恢复，已放弃本轮领码');
+        return '';
+      }
+      /* await 期间可能已经出现身份（导入接管备份码 / 口令派生 / 另一处领码）：
+         绝不能用后到的 init 结果把它们覆盖掉。 */
+      if (State.s.syncCode) { if (typeof Me !== 'undefined' && Me.renderCode) Me.renderCode(); return State.s.syncCode; }
+      if (pendingImportTxn() || guard.size) {
+        setSyncState('已暂停：本机有导入/保护状态，暂不接管新同步码');
+        return '';
+      }
       State.s.syncCode = j.code;
       State.save();
       /* renderCode 定义在 Me 模块内，此处不可裸调用（此前裸调 → ReferenceError 被 catch 吞成"离线模式"） */
@@ -939,28 +1414,80 @@ const Sync = (() => {
     /* 同上：必须走 Me.renderCode，裸调用会抛 ReferenceError 并中断整个云同步初始化 */
     if (typeof Me !== 'undefined' && Me.renderCode) Me.renderCode();
     setSyncState(State.s.syncCode ? (lastState || '待同步') : '未生成');
+    { /* 事务已收尾但删除失败留下的 done 标记：启动时清掉，不挡路 */
+      const t = loadLS(LS.importTxn, null);
+      if (t && t.status === 'done') { try { localStorage.removeItem(LS.importTxn); } catch (e) { /* 忽略 */ } }
+    }
+    if (pendingImportTxn()) {
+      setSyncState('上次导入/恢复未完成：已暂停云端读写；请先导出备份并在「数据」里确认当前数据');
+      return;
+    }
+    if (guard.size) {
+      /* 有导入保护：启动时不做任何自动云端合并/补传，等用户手动「从云端恢复」拿到
+         strict complete 的完整数据再解保护。离线/重启/换码都绕不过去。 */
+      setSyncState('已暂停备份：' + guardedDomains().join('/') + ' 待与云端完整合并；请先「从云端恢复」');
+      return;
+    }
     if (State.s.syncCode && State.s.syncOn) {
       try {
+        alignHashCode();
+        const localHistBefore = loadLS('ws_sessions', []);
+        const localRulesBefore = loadLS(LS.rules, []);
+        const ep = epoch();                 // 本轮读数所属的“代”
         const j = await request('state.get', { domain: 'ALL' });
+        if (ep !== epoch()) {
+          /* await 期间发生导入/另一次恢复：旧响应必须丢弃，绝不能覆盖新内容 */
+          setSyncState('检测到导入/恢复，已放弃本轮自动合并');
+          return;
+        }
         let changed = false;
         for (const d of DOMAINS) { if (merge(d, j[d]).changed) changed = true; }
         if (changed) { Chat.renderMsgs(); KB.render(); }
-        /* 本地非空但云端更新（常见于重装/换设备）→ 不静默丢弃，提示可手动恢复 */
-        if (!changed && j.hist && Array.isArray(j.hist.sessions)) {
-          const cloudMax = j.hist.sessions.reduce((m, s) => Math.max(m, s.ts || 0), 0);
-          const localMax = loadLS('ws_sessions', []).reduce((m, s) => Math.max(m, s.ts || 0), 0);
-          if (cloudMax > localMax + 60000) toast('云端有更新的对话，可在「我的 → 从云端恢复」拉取', 3500);
+
+        /* 自动合并在本地非空时不会碰 hist/rules。若云端含本地没有的更新，
+           本轮必须先“只读等待”，否则下面的补传会整域覆盖掉另一台设备的数据。 */
+        let cloudNewer = false;
+        const cloudHist = (j.hist && Array.isArray(j.hist.sessions))
+          ? j.hist.sessions : (Array.isArray(j.hist) ? [{ id: 'legacy', msgs: j.hist, ts: 0 }] : []);
+        if (localHistBefore.length && cloudHist.length) {
+          const local = loadLS('ws_sessions', []);
+          const localIds = new Set(local.map((s) => s.id));
+          const cloudOnly = cloudHist.some((s) => s && !localIds.has(s.id));
+          const cloudMax = cloudHist.reduce((m, s) => Math.max(m, (s && s.ts) || 0), 0);
+          const localMax = local.reduce((m, s) => Math.max(m, (s && s.ts) || 0), 0);
+          if (cloudOnly || cloudMax > localMax + 60000) { hold.add('hist'); cloudNewer = true; }
+          else hold.delete('hist');
         }
-        for (const d of DOMAINS) { hashes[d] = djb2(snapshot(d).s); }
+        const cloudRules = Array.isArray(j.rules) ? j.rules : [];
+        if (localRulesBefore.length && cloudRules.length) {
+          const have = new Set(loadLS(LS.rules, []).map((r) => r && r.text));
+          if (cloudRules.some((r) => r && r.text && !have.has(r.text))) {
+            hold.add('rules'); cloudNewer = true;
+          } else hold.delete('rules');
+        }
+        if (cloudNewer) toast('云端有另一台设备的新内容；自动备份已暂停，请先在「我的 → 从云端恢复」合并', 6000);
+
+        /* 上次成功备份后又改过、但没等到 30 秒自动备份就被关掉 → 这里必须补传。
+           不能把“当前快照”直接当已同步，否则关机前那段修改会永久滞留本地。 */
+        const pending = [];
+        for (const d of DOMAINS) {
+          const sig = packSignature(snapshot(d));
+          /* 有差异的域**不**更新哈希：留着旧值，pushAll 才会真的重传；
+             成功上传后 pushAll 自己会写入新值。 */
+          if (hashes[d] !== sig && !hold.has(d)) pending.push(d);
+        }
         saveLS('ws_sync_hashes', hashes);
-        setSyncState('已同步');
+        setSyncState(hold.size ? '已暂停自动备份：云端有更新待合并' : '已同步');
+        if (pending.length) markDirty(...pending);
       } catch (e) { setSyncState('云同步失败：' + e.message); }
     } else if (State.s.syncOn) {
       await ensureCode(); // 新设备：先领同步码，聊天/备份都靠它
     }
   }
 
-  return { request, streamChat, markDirty, pushAll, restore, ensureCode, init, setSyncState, lastError };
+  return { request, streamChat, markDirty, pushAll, restore, ensureCode, init, setSyncState, lastError,
+    protect, guardedDomains, guardRaw, restoreGuard, pendingImportTxn, beginImportTxn, finishImportTxn,
+    failImportTxn, confirmUnfinishedImport };
 })();
 
 /* ===== 口令式同步码 =====
@@ -1013,18 +1540,43 @@ const Pass = (() => {
      重装（本地为空）时是「拉回」；平时改口令时是「两边并集」。两条路径都不会丢数据。 */
   async function apply(pw) {
     const code = await derive(pw);
-    const oldCode = State.s.syncCode;
-    const oldMode = State.s.pwMode;
-    State.s.syncCode = code;
+    /* 恢复会直接合并本地多个域；失败时必须整体回滚，不能只退同步码，
+       否则目标码的数据会留在本机，随后被自动备份写进旧码。 */
+    const snapKeys = ['ws_sessions', LS.kb, LS.rules, LS.mem, LS.state,
+      'ws_sync_hashes', 'ws_sync_shard_hashes', LS.modelCandidate];
+    const snapLs = new Map(snapKeys.map((k) => [k, localStorage.getItem(k)]));
+    const snapState = JSON.parse(JSON.stringify(State.s));
+    const rollback = () => {
+      for (const k of snapKeys) {
+        const v = snapLs.get(k);
+        try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch (e) { /* 尽力回滚 */ }
+      }
+      State.s = snapState;
+      Sessions.invalidate();
+    };
 
+    State.s.syncCode = code;
     let pulled = 0;
     try {
       pulled = await Sync.restore(code);          // 码不存在会抛 NO_SUCH_CODE，属正常（首次启用）
     } catch (e) {
-      if (e.code !== 'NO_SUCH_CODE' && e.status !== 404) {
-        State.s.syncCode = oldCode; State.s.pwMode = oldMode; State.save();   // 失败回滚，不留半截状态
+      if (e.code === 'STALE') {
+        /* 期间发生了导入/另一恢复：本轮口令设置取消。以存储里的现状为准恢复内存身份
+           （导入可能已经改过身份），绝不回滚刚导入的数据，也不 push。 */
+        State.s = loadLS(LS.state, snapState);
+        Sessions.invalidate();
         throw e;
       }
+      if (e.code !== 'NO_SUCH_CODE' && e.status !== 404) {
+        rollback();                               // 失败回滚，不留半截状态
+        throw e;
+      }
+    }
+    /* 本机写盘失败时，syncCode 已指向目标码、本地却只有半份数据。
+       此时绝不能 pushAll —— 会把残缺并集盖掉云端完整备份。 */
+    if (pulled && pulled.saveFailed) {
+      rollback();
+      throw new Error('本机存储已满，恢复未完成；云端数据没有被改动。请先导出备份并清理本机后重试');
     }
 
     State.s.pwMode = true;
@@ -1088,7 +1640,10 @@ const Safety = (() => {
   }
 
   function afterOk(r, msg) {
-    const n = (r && r.pulled) || 0;
+    const pulled = r && r.pulled;
+    const n = (pulled && typeof pulled === 'object')
+      ? (Number(pulled.classes) || 0)
+      : (Number(pulled) || 0);
     if (r && r.backed === false) {
       /* 口令本身已生效，但云端没写上去 —— 必须说清楚，否则用户以为已经受保护了。
          顺带带上真实原因：原先一律说"网络"，实测多数是包体超限，会把人带偏。 */
@@ -1362,7 +1917,7 @@ const Chat = (() => {
   }
 
   function hist() { return Sessions.curMsgs(); }
-  function saveHist(h) { Sessions.put(h, HIST_MAX); }
+  function saveHist(h) { return Sessions.put(h, HIST_MAX); }
   function meta() { return loadLS(LS.meta, { rounds: 0 }); }
 
   /* ---- 打字机状态：{idx, shown}，renderMsgs 按 shown 截断显示 ---- */
@@ -1414,16 +1969,20 @@ const Chat = (() => {
   /* ---- 流式渲染：首块到达时开一个空气泡，之后只改这一个元素的 innerHTML ----
      与打字机的区别：打字机是「已有全文、假装慢慢打」；这里是真实边收边写。
      全量 renderMsgs() 在流式期间不能每条都调（几十次重排会卡），故只原地更新气泡。 */
-  function beginLiveBubble() {
-    const h = hist();
-    h.push({ role: 'assistant', content: '', ts: now() });
-    saveHist(h);
-    renderMsgs();
-    const idx = hist().length - 1;     // 落盘可能截断，取落盘后的真实下标
-    streamingIdx = idx;
+  function beginLiveBubble(sid) {
+    const msgs = Sessions.msgsById(sid);
+    if (!msgs) return -1;
+    msgs.push({ role: 'assistant', content: '', ts: now() });
+    const saved = Sessions.putMsgsById(sid, msgs, HIST_MAX);
+    if (!saved) return -1;
+    const idx = saved.length - 1;      // 落盘可能截断，取落盘后的真实下标
+    streamingIdx = idx;                // 必须先置位，再渲染，否则操作条会在流式期间露出
+    if (Sessions.curId() === sid) renderMsgs();
     return idx;
   }
-  function pushLive(idx, allText) {
+  function pushLive(sid, idx, allText) {
+    /* 用户切走后不再改当前会话的缓存/DOM；最终仍按 sid 把完整回答写回原会话。 */
+    if (Sessions.curId() !== sid || idx < 0) return;
     const h = hist();
     if (h[idx]) h[idx].content = allText;   // 只改缓存，不落盘（避免每条增量都写 localStorage）
     const b = bubbleEl(idx);
@@ -1523,10 +2082,11 @@ const Chat = (() => {
   }
 
   function pushMsg(role, content) {
-    const h = hist();
+    const h = hist().slice();
     h.push({ role, content, ts: now() });
-    saveHist(h);
+    if (!saveHist(h)) return false;
     renderMsgs();
+    return true;
   }
 
   /* 反馈 → 法则（可反悔：点另一个切换；再点当前的评价 = 取消并撤销对应法则） */
@@ -1689,13 +2249,20 @@ const Chat = (() => {
     const o = opts || {};
     const q = String(text || '').trim();
     if (!q || sending) return;
+    if (!Sessions.ensure()) return false;
+    /* 编辑与新提问一起落盘，写失败时不截掉原记录、不发请求。 */
+    stopTypewriter(true);
+    if (editIdx != null) {
+      const revised = hist().slice(0, editIdx);
+      if (!o.noPushUser) revised.push({ role: 'user', content: q, ts: now() });
+      if (!saveHist(revised)) return false;
+      editIdx = null;
+      cancelEditBar();
+      renderMsgs();
+    } else if (!o.noPushUser && !pushMsg('user', q)) return false;
     sending = true;
-    stopTypewriter(true);   // 上一条还在打字就先瞬间补全
     setSendMode(true);
-    /* 编辑重发：先截掉被编辑那条及其之后，再作为新提问发出 */
-    if (editIdx != null) { saveHist(hist().slice(0, editIdx)); editIdx = null; cancelEditBar(); }
-    if (!o.noPushUser) pushMsg('user', q);
-    Sessions.ensure();
+    const sid = Sessions.curId();     // 整轮回答的目标会话；await 期间切走也不会写错
     showTyping();
     stopCtl = new AbortController();
     const all = hist();
@@ -1733,9 +2300,9 @@ const Chat = (() => {
           const r = await Sync.streamChat(payload, {
             signal: stopCtl.signal,
             onDelta: (piece) => {
-              if (!gotAny) { gotAny = true; hideTyping(); liveIdx = beginLiveBubble(); }
+              if (!gotAny) { gotAny = true; hideTyping(); liveIdx = beginLiveBubble(sid); }
               full += piece;
-              pushLive(liveIdx, full);
+              pushLive(sid, liveIdx, full);
             },
           });
           if (!full) full = r.text || '';
@@ -1753,7 +2320,10 @@ const Chat = (() => {
             streamed = true; finished = true;        // 已吐字后断流：保留半截，不重试（重试会重复内容）
             toast('网络中断，已保留已生成的内容', 3200);
           } else if (e && e.code) {
-            throw e;                                 // 业务错误（LIMIT/AI_AUTH/BAD_CODE…）原样上报
+            /* wsstream 自身故障时，只要还没吐字就允许降级到非流式（wsapi 可能正常）。
+               限流/授权/同步码这类业务错误仍然原样上报，不无谓重试。 */
+            const recoverable = ['AI_UPSTREAM', 'INTERNAL', 'READ_ERR', 'NO_USER'];
+            if (recoverable.indexOf(e.code) < 0) throw e;
           }
           /* 其余（连接失败等，尚未吐字）：落到下面走非流式 */
         }
@@ -1774,16 +2344,20 @@ const Chat = (() => {
       if (streamed) {
         if (!full) full = '（空回答）';
         endLiveBubble();
-        const h2 = hist();                       // 落盘可能截断下标，故以活体下标为准并对齐
-        if (h2[liveIdx]) h2[liveIdx].content = full;
-        else h2.push({ role: 'assistant', content: full, ts: now() });
-        saveHist(h2);
-        renderMsgs();                            // 补上流式期间被隐藏的评价条
+        const h2 = Sessions.msgsById(sid);       // 按发起时的会话 id 落盘，不用“当前会话”
+        if (h2) {
+          if (h2[liveIdx]) h2[liveIdx].content = full;
+          else h2.push({ role: 'assistant', content: full, ts: now() });
+          Sessions.putMsgsById(sid, h2, HIST_MAX);
+        }
+        if (Sessions.curId() === sid) renderMsgs();   // 补上流式期间被隐藏的评价条
       } else {
-        const h = hist();
+        const h = Sessions.msgsById(sid) || [];
         h.push({ role: 'assistant', content: full, ts: now() });
-        saveHist(h);
-        startTypewriter(hist().length - 1, full);   // 用落盘（含截断）后的真实下标
+        const saved = Sessions.putMsgsById(sid, h, HIST_MAX);
+        if (saved && Sessions.curId() === sid) {
+          startTypewriter(saved.length - 1, full);   // 用落盘（含截断）后的真实下标
+        }
       }
       announce('问史回答：' + full.slice(0, 80));
       if (typeof leftN === 'number') { State.s.left = leftN; State.save(); }
@@ -1806,9 +2380,13 @@ const Chat = (() => {
         toast('已停止生成');
       } else if (!e.silent) {
         const msg = e.code === 'LIMIT' ? e.message : '回答失败：' + e.message;
-        $('#chat-msgs').insertAdjacentHTML('beforeend', `
-          <div class="msg bot"><div class="bubble msg-err">${esc(msg)}<br><span class="err-hint">内容已保留，稍后可重试</span></div></div>`);
-        $('#chat-msgs').scrollTop = 1e9;
+        if (Sessions.curId() === sid) {
+          $('#chat-msgs').insertAdjacentHTML('beforeend', `
+            <div class="msg bot"><div class="bubble msg-err">${esc(msg)}<br><span class="err-hint">内容已保留，稍后可重试</span></div></div>`);
+          $('#chat-msgs').scrollTop = 1e9;
+        } else {
+          toast(msg + '（发生在原对话中）', 6000);
+        }
       }
     } finally {
       streamingIdx = -1;
@@ -1958,7 +2536,13 @@ const Me = (() => {
          modelAllowed 拦下、静默回落默认模型 —— 用户看到 A、实际跑 B。 */
       const ids = list.map(m => m.id);
       const cur = State.s.model;
-      if (list[0] && (!cur || ids.indexOf(cur) < 0)) { State.s.model = list[0].id; State.save(); }
+      const candidate = loadLS(LS.modelCandidate, '');
+      if (list[0] && (!cur || ids.indexOf(cur) < 0)) {
+        State.s.model = (candidate && ids.indexOf(candidate) >= 0) ? candidate : list[0].id;
+        State.save();
+        Sync.markDirty('settings');   // 让云端也收敛，别让下一台设备再复活旧模型
+      }
+      if (candidate) { try { localStorage.removeItem(LS.modelCandidate); } catch (e) { /* ignore */ } }
       fillModelSelect();
       if (!silent) toast('已更新模型列表（' + list.length + ' 款）');
     } catch (e) {
@@ -2001,46 +2585,250 @@ const Me = (() => {
     setTimeout(() => URL.revokeObjectURL(a.href), 5000);
   }
 
-  function importBackup(text) {
+  /* 导入预览：只读本机与文件、纯计算合并结果，不写任何东西。
+     返回 { ok, cap, changed, preview, plan }；ok=false 时调用方只提示、不动数据。 */
+  function inspectBackup(text) {
     let j;
-    try { j = JSON.parse(text); } catch (e) { toast('文件不是有效备份'); return; }
-    if (!j || j.app !== 'wenshi') { toast('不是问史的备份文件'); return; }
-    if (Array.isArray(j.kb)) KB.add(j.kb.map(e => ({ ...e, id: e.id || uid() })));
-    if (Array.isArray(j.sessions) && j.sessions.length) {
-      saveLS('ws_sessions', j.sessions);
-      State.s.curSession = j.cur || j.sessions[0].id;
-      State.save();
-    } else if (Array.isArray(j.hist) && j.hist.length) {
-      // 兼容旧版备份：单聊天记录 → 转成一个会话
-      const firstQ = j.hist.find(m => m.role === 'user');
-      const id = uid();
-      saveLS('ws_sessions', [{ id, title: cleanTitle((firstQ && firstQ.content) || '') || '导入的对话', ts: now(), msgs: j.hist }]);
-      State.s.curSession = id;
-      State.save();
+    try { j = JSON.parse(String(text == null ? '' : text)); }
+    catch (e) { return { ok: false, error: '文件不是有效备份' }; }
+    if (!j || j.app !== 'wenshi') return { ok: false, error: '不是问史的备份文件' };
+
+    /* 兼容旧版：sessions（v2/v3）优先；只有 hist（v1 单会话）时转成一个会话 */
+    let incoming = [];
+    let legacy = false;
+    if (Array.isArray(j.sessions) && j.sessions.length) incoming = j.sessions;
+    else if (Array.isArray(j.hist) && j.hist.length) {
+      legacy = true;
+      const msgs = HistMerge.validMsgs(j.hist);
+      if (msgs.length) {
+        const first = msgs.find((m) => m.role === 'user');
+        incoming = [{
+          id: 'legacy-' + HistMerge.fingerprint([{ role: 'user', content: String((first && first.content) || '') }]),
+          title: cleanTitle((first && first.content) || '') || '导入的对话',
+          ts: msgs.reduce((m, x) => Math.max(m, Number(x.ts) || 0), 0),
+          msgs,
+        }];
+      }
     }
-    if (j.mem && j.mem.profile) Mem.set(j.mem.profile);
-    if (Array.isArray(j.rules)) { saveLS(LS.rules, j.rules.map(r => (typeof r === 'string' ? { id: uid(), text: r, src: 'fb', ts: now() } : { ...r, id: r.id || uid() }))); Sync.markDirty('rules'); }
-    if (j.meta && j.meta.rounds) saveLS(LS.meta, j.meta);
-    if (j.settings) {
-      if (j.settings.model) { State.s.model = j.settings.model; }
-      if (typeof j.settings.digestOn === 'boolean') State.s.digestOn = j.settings.digestOn;
-      if (typeof j.settings.kbOn === 'boolean') State.s.kbOn = j.settings.kbOn;
-      if (typeof j.settings.rememberOn === 'boolean') State.s.rememberOn = j.settings.rememberOn;
-      State.save();
+
+    const hp = HistMerge.plan(Sessions.all(), incoming, {
+      maxSess: Sessions.MAX || 30, budget: Sessions.BUDGET || (3.2 * 1024 * 1024),
+    });
+    const kp = ItemMerge.kb(loadLS(LS.kb, []), Array.isArray(j.kb) ? j.kb : [], 500);
+    const rp = ItemMerge.rules(loadLS(LS.rules, []), Array.isArray(j.rules) ? j.rules : [], 40);
+
+    const metaNow = Number((loadLS(LS.meta, { rounds: 0 }) || {}).rounds) || 0;
+    const metaRounds = Math.max(metaNow, Number(j.meta && j.meta.rounds) || 0);
+    const localMem = loadLS(LS.mem, { profile: '', ts: 0 }) || {};
+    const bProfile = String((j.mem && j.mem.profile) || '').trim();
+    const memTake = !!bProfile && !String(localMem.profile || '').trim();
+    const mem = memTake ? { profile: bProfile.slice(0, 800), ts: Number(j.mem && j.mem.ts) || now() } : null;
+
+    const localCode = String(State.s.syncCode || '').toUpperCase();
+    const bCode = (typeof j.syncCode === 'string' && /^[A-Z2-7]{12}$/i.test(j.syncCode))
+      ? j.syncCode.toUpperCase() : '';
+    const adoptCode = !localCode && !!bCode;
+
+    const capFail = hp.capFailed
+      ? ('对话：' + hp.capReason)
+      : (kp.capFailed ? '知识库将超过 500 条' : (rp.capFailed ? '法则将超过 40 条' : ''));
+    const changed = !!(hp.changed || kp.added || rp.added || memTake
+      || metaRounds > metaNow || adoptCode);
+
+    const lines = [];
+    if (capFail) lines.push('注意：' + capFail + '。本次不会导入任何内容，本机也不会改动；请先「导出备份」并清理旧数据后重试。');
+    lines.push('备份时间：' + (j.ts ? new Date(Number(j.ts)).toLocaleString('zh-CN') : '未记录')
+      + (legacy ? '（旧版单会话备份）' : ''));
+    lines.push('对话：' + ((hp.added + hp.copied) > 0
+      ? ('新增 ' + (hp.added + hp.copied) + ' 个' + (hp.copied ? ('（其中备份副本 ' + hp.copied + ' 个）') : ''))
+      : '无新增')
+      + (hp.updated ? ('，更新 ' + hp.updated + ' 个') : '')
+      + (hp.skipped ? ('，跳过 ' + hp.skipped + ' 个相同/本机更完整') : '')
+      + (hp.conflicts ? ('，' + hp.conflicts + ' 个同名冲突未写入') : '') + '。');
+    lines.push('知识库：新增 ' + kp.added + ' 条，跳过 ' + kp.skipped + ' 条重复/本机已有。');
+    lines.push('法则：新增 ' + rp.added + ' 条，跳过 ' + rp.skipped + ' 条重复。');
+    lines.push('记忆档案：' + (memTake ? '本机为空，将导入备份里的内容。'
+      : (String(localMem.profile || '').trim() ? '保留本机内容（不覆盖）。' : '两边都为空。')));
+    lines.push('模型与开关：保持本机不变（导入不覆盖设置）。');
+    lines.push('同步身份：' + (localCode
+      ? ('保留本机同步码 ' + localCode + '（不采用备份里的' + (bCode ? ' ' + bCode : '') + '）。')
+      : (bCode
+        ? ('本机没有同步码，将采用备份里的 ' + bCode + '（只有本机无码时才接管身份）。')
+        : '本机和备份都没有同步码，导入后联网仍会生成新码。')));
+    lines.push('导入后先只存本机，并暂停相关自动备份；需要在「我的 → 从云端恢复」对当前码完整合并一次，才会恢复回写。');
+    if (!changed && !capFail) lines.push('本机已经拥有备份里的全部内容，确认后不会改动任何数据。');
+
+    return {
+      ok: !capFail, cap: !!capFail, error: capFail ? lines[0] : '',
+      changed, preview: lines.join('\n'),
+      j, plan: { hp, kp, rp, mem, memTake, metaNow, metaRounds, adoptCode, bCode, localCode, legacy },
+    };
+  }
+
+  /* 原子写入：先落事务标记，任一键写失败就整体回滚；回滚也失败时保留标记并全局 fail-closed。 */
+  function applyImport(r) {
+    if (Sync.pendingImportTxn && Sync.pendingImportTxn()) {
+      toast('上次导入/恢复未完成：请先导出备份并在「数据」里确认当前数据，再导入新文件', 8000);
+      return { ok: false, blocked: true };
     }
-    /* 备份里带着云同步身份（同步码）时一并采用 —— 仅当本地还没有码，避免覆盖当前身份。
-       这样「导出文件 → 重装 → 导入文件」能连云端关系一起恢复。 */
-    if (!State.s.syncCode && typeof j.syncCode === 'string' && /^[A-Z2-7]{12}$/.test(j.syncCode)) {
-      State.s.syncCode = j.syncCode;
-      if (typeof j.syncOn === 'boolean') State.s.syncOn = j.syncOn;
-      State.save();
-      renderCode();
-      toast('已同时恢复云同步身份（' + j.syncCode + '）', 5000);
+    const p = r.plan, hp = p.hp, kp = p.kp, rp = p.rp;
+    const doms = [];
+    if (hp.changed) doms.push('hist');
+    if (kp.added) doms.push('kb');
+    if (rp.added) doms.push('rules');
+    if (p.memTake) doms.push('mem');
+    if (p.adoptCode) for (const d of DOMAINS) if (doms.indexOf(d) < 0) doms.push(d);
+
+    const snapState = JSON.parse(JSON.stringify(State.s));
+    if (!Sync.beginImportTxn(doms)) {
+      toast('本机存储已满，导入还没有开始；请先「导出备份」并清理', 8000);
+      return { ok: false, error: '无法写入导入事务标记（存储已满）' };
     }
-    Sessions.invalidate();          // 直接写了 ws_sessions，必须让会话缓存失效，否则读到的还是旧列表
-    Sync.markDirty('hist');
-    Chat.renderMsgs(); KB.render(); fillSettings();
-    toast('导入完成');
+    const written = [];
+    let failedKey = '';
+    const rawOf = (k) => { try { return localStorage.getItem(k); } catch (e) { return null; } };
+    /* 逐键写前/后核验：已是目标值就不写；写完必须读回一致才算成功。 */
+    const write = (k, v) => {
+      let target;
+      try { target = JSON.stringify(v); } catch (e) { failedKey = k; return false; }
+      const before = rawOf(k);
+      if (before === target) return true;
+      if (!saveLS(k, v)) {
+        if (rawOf(k) !== before) written.push({ key: k, before });
+        failedKey = k;
+        return false;
+      }
+      if (rawOf(k) !== target) {
+        written.push({ key: k, before });
+        failedKey = k;
+        return false;
+      }
+      written.push({ key: k, before });
+      return true;
+    };
+    const guardRawBefore = (typeof Sync.guardRaw === 'function') ? Sync.guardRaw() : null;
+    let guardTouched = false;
+    try {
+      if (hp.changed && !write('ws_sessions', hp.list)) throw new Error('hist');
+      if (kp.added && !write(LS.kb, kp.list)) throw new Error('kb');
+      if (rp.added && !write(LS.rules, rp.list)) throw new Error('rules');
+      if (p.memTake && !write(LS.mem, p.mem)) throw new Error('mem');
+      if (p.metaRounds > p.metaNow) {
+        const meta = { ...(loadLS(LS.meta, { rounds: 0 }) || {}), rounds: p.metaRounds };
+        if (!write(LS.meta, meta)) throw new Error('meta');
+      }
+      if (p.adoptCode) {
+        State.s.syncCode = p.bCode;
+        if (typeof r.j.syncOn === 'boolean') State.s.syncOn = r.j.syncOn;
+        if (!write(LS.state, State.s)) throw new Error('state');
+      }
+      /* 保护是成功提交的一部分：先落盘并读回验证，再收事务标记；
+         保护没写成绝不能报成功。 */
+      if (doms.length) {
+        guardTouched = true;
+        if (!Sync.protect(doms)) throw new Error('guard');
+      }
+      if (!Sync.finishImportTxn()) {
+        Sessions.invalidate();
+        Chat.renderMsgs(); KB.render(); fillSettings(); renderTxn();
+        toast('导入已写入，但事务收尾未完成：已暂停云端备份。'
+          + '请先「导出备份」，并在「数据 → 导入状态」确认当前数据', 11000);
+        return { ok: false, committed: true, txnStuck: true, guarded: doms };
+      }
+    } catch (e) {
+      /* 只回滚真正动过的键；没写过的键绝不碰，避免回滚本身制造新损坏。 */
+      let rollbackOk = true;
+      for (const rec of written.slice().reverse()) {
+        const cur = rawOf(rec.key);
+        if (cur === rec.before) continue;              // 实际没变
+        try {
+          if (rec.before == null) localStorage.removeItem(rec.key);
+          else localStorage.setItem(rec.key, rec.before);
+        } catch (e2) { rollbackOk = false; }
+        if (rawOf(rec.key) !== (rec.before == null ? null : rec.before)) rollbackOk = false;
+      }
+      if (guardTouched && !Sync.restoreGuard(guardRawBefore)) rollbackOk = false;
+      State.s = snapState;
+      Sessions.invalidate();
+      Chat.renderMsgs(); KB.render(); fillSettings();
+      if (rollbackOk) {
+        const stuck = !Sync.finishImportTxn();
+        toast('导入失败（' + (failedKey || '保护落盘') + '），本机数据已回滚，云端没有被改动'
+          + (stuck ? '；但事务标记未清除，备份仍暂停，请导出备份后重启确认' : ''), 10000);
+        return { ok: false, rolledBack: true, txnStuck: stuck,
+          error: '写入失败：' + (failedKey || '保护落盘') };
+      }
+      const markerOk = Sync.failImportTxn('import');
+      if (markerOk) Sync.protect(doms.length ? doms : DOMAINS);   // 标记为硬保护；guard 是额外一层
+      renderTxn();
+      toast('导入写入失败，且回滚没有确认成功：本机可能是半份数据。'
+        + (markerOk ? '已暂停云端备份（事务标记已保留）' : '保护标记也没能落盘，请立即导出备份')
+        + '。请先「导出备份」，再到「数据 → 导入状态」确认当前数据', 11000);
+      return { ok: false, rollbackFailed: true, markerFailed: !markerOk,
+        error: '写入失败且回滚未确认：' + (failedKey || '保护落盘') };
+    }
+
+    Sessions.invalidate();
+    Chat.renderMsgs(); KB.render(); fillSettings(); renderTxn();
+    const bits = [];
+    if (hp.added) bits.push(hp.added + ' 个新对话');
+    if (hp.updated) bits.push(hp.updated + ' 个对话更新');
+    if (hp.copied) bits.push(hp.copied + ' 个备份副本');
+    if (kp.added) bits.push(kp.added + ' 条知识库');
+    if (rp.added) bits.push(rp.added + ' 条法则');
+    if (p.memTake) bits.push('记忆档案');
+    if (p.adoptCode) bits.push('采用备份同步码 ' + p.bCode);
+    toast('导入完成：' + (bits.length ? bits.join('、') : '无需改动')
+      + '。已暂停这部分自动备份，请到「从云端恢复」完整合并一次', 9000);
+    return {
+      ok: true, changed: true,
+      added: { hist: hp.added + hp.copied, kb: kp.added, rules: rp.added },
+      guarded: doms,
+    };
+  }
+
+  function importBackup(text) {
+    if (Sync.pendingImportTxn && Sync.pendingImportTxn()) {
+      toast('上次导入/恢复未完成：请先导出备份并在「数据」里确认当前数据，再导入新文件', 8000);
+      return { ok: false, blocked: true };
+    }
+    const r = inspectBackup(text);
+    if (!r.ok) { toast(r.error || '无法读取备份', 8000); return r; }
+    if (!r.changed) { toast('备份内容本机都有，无需导入'); return { ...r, noop: true }; }
+    if (typeof confirm === 'function' && !confirm(r.preview)) {
+      toast('已取消导入，本机没有任何改动');
+      return { ...r, canceled: true };
+    }
+    return applyImport(r);
+  }
+
+  /* 半次导入的恢复入口：只清标记、继续保护，绝不在没有完整合并前恢复回写。 */
+  function confirmTxn() {
+    const t = Sync.pendingImportTxn && Sync.pendingImportTxn();
+    if (!t) return;
+    const go = confirm('上次导入/恢复没有正常完成，本机数据可能只写入了一部分。\n\n'
+      + '请先「导出备份」留底。确认当前本机数据就是你想要的内容吗？\n'
+      + '确认后备份仍会暂停，直到你在「从云端恢复」完整合并一次。');
+    if (!go) return;
+    const ok = Sync.confirmUnfinishedImport();
+    renderTxn(); fillSettings();
+    toast(ok
+      ? '已确认当前数据；备份仍暂停，请到「从云端恢复」完整合并一次'
+      : '确认没有完成：本机存储可能已满，保护/标记没有落盘；请先导出备份并清理后重试', 10000);
+  }
+
+  function renderTxn() {
+    const row = $('#me-import-txn-row');
+    const txt = $('#me-import-txn-text');
+    const t = Sync.pendingImportTxn && Sync.pendingImportTxn();
+    if (row) row.classList.toggle('hidden', !t);
+    if (txt) {
+      const kind = (t && t.kind === 'restore') ? '从云端恢复' : '导入';
+      txt.textContent = !t ? '—'
+        : (t.status === 'rollback_failed'
+          ? ('上次' + kind + '写入失败且回滚未确认，本机可能是半份数据')
+          : ('上次' + kind + '没有正常完成（可能被中途关闭），本机可能是半份数据'));
+    }
   }
 
   function fillSettings() {
@@ -2056,6 +2844,7 @@ const Me = (() => {
     if (lf) lf.textContent = (typeof State.s.left === 'number') ? (State.s.left + ' 次') : '—';
     fillModelSelect();
     renderRules();
+    renderTxn();
   }
 
   function renderRules() {
@@ -2118,8 +2907,8 @@ const Me = (() => {
     if (hint) {
       const mine = State.s.syncCode || '';
       hint.innerHTML = mine
-        ? ('本机当前同步码：<b class="mono">' + mine + '</b>。这里要填的是<b>另一台设备/另一份备份</b>的码，'
-          + '填本机自己的码不会有新数据。')
+        ? ('本机当前同步码：<b class="mono">' + mine + '</b>。可以填<b>另一台设备/另一份备份</b>的码；'
+          + '也可以填本机这个码，用于拉回另一台设备写进同一码里的新对话。')
         : '本机还没生成同步码，填你要恢复的那台设备的码即可。';
     }
     $('#modal-code').classList.remove('hidden');
@@ -2155,12 +2944,16 @@ const Me = (() => {
     $('#modal-code-ok').addEventListener('click', async () => {
       const want = $('#modal-code-input').value.trim().toUpperCase();
       const mine = State.s.syncCode;    // 本机当前身份。恢复过程绝不动它
-      /* 把自己这个码填进去 = 「从自己恢复」，永远不可能有新数据。
-         这是最容易踩的坑，必须当场拦住并把方向讲清楚，而不是回一句含混的失败提示。 */
-      if (want && mine && want === String(mine).toUpperCase()) {
-        toast('这就是本机当前的同步码（' + mine + '）。「从云端恢复」要填【另一台设备 / 另一份备份】的码；'
-          + '填本机自己的码不会有新数据。', 7000);
+      if (!want) {
+        toast('请输入 12 位同步码（留空不会自动恢复本机自己的码）', 5000);
         return;
+      }
+      /* 同码不等于“没有新数据”：两台设备共用一个码时，另一台的新对话就在这个码里。
+         允许合并，但把后果说清楚，避免用户误以为会切换到别的账户。 */
+      if (mine && want === String(mine).toUpperCase()) {
+        const go = confirm('这就是本机当前的同步码。继续会把云端较新的对话合并到本机，'
+          + '并把合并结果回写云端（不会清空任何一边）。继续吗？');
+        if (!go) return;
       }
       /* 恢复后统一刷新（含会话列表）——否则数据已在库里、界面上却看不见 */
       const refreshUI = () => {
@@ -2171,8 +2964,40 @@ const Me = (() => {
       try {
         /* restore() 用的是参数里的码，不依赖 State.s.syncCode，所以这里无需先改身份 */
         const res = await Sync.restore(want);
+        if (res.rollbackFailed) {
+          refreshUI();
+          toast('恢复失败且回滚没有确认成功：本机可能是半份合并结果。'
+            + (res.markerFailed ? '事务标记也没能保存，请立即导出备份' : '已保留事务标记并暂停云端备份')
+            + '；请先「我的 → 导出备份」，再到「数据 → 导入状态」确认当前数据', 12000);
+          return;
+        }
+        if (res.txnStuck) {
+          refreshUI();
+          toast(res.saveFailed || res.capFailed || res.conflict
+            ? '恢复失败且已回滚，但事务收尾未完成：备份仍暂停；请先导出备份后重启确认'
+            : '恢复已合并，但事务收尾未完成：备份仍暂停；请先导出备份后重启确认', 11000);
+          return;
+        }
+        if (res.releaseFailed) {
+          refreshUI();
+          toast('恢复已合并，但保护标记没能清除（本机存储可能已满）：备份继续暂停。'
+            + '请先「我的 → 导出备份」并清理后重试', 11000);
+          return;
+        }
         if (res.saveFailed) {
-          toast('本机存储已满，恢复的数据没能写入。请先「我的 → 导出备份」，清理后再重试', 8000);
+          toast('本机存储已满，恢复的数据没能写入（已回滚到恢复前）。'
+            + '请先「我的 → 导出备份」，清理后再重试', 9000);
+          return;
+        }
+        if (res.capFailed) {
+          toast('恢复没有完成：合并会超出本机容量（' + (res.capReason || '数据域') + '）。'
+            + '已保持暂停备份；请先「我的 → 导出备份」并清理后重试', 9000);
+          return;
+        }
+        if (res.conflict) {
+          toast('恢复没有完成：云端' + (res.conflict === 'kb' ? '知识库' : '对话')
+            + '与导入的数据有不同版本，为避免丢数据本次没有合并（本机已回滚）。'
+            + '已保持暂停备份；请先「我的 → 导出备份」留底后再处理', 10000);
           return;
         }
         if (!res.changed) {
@@ -2210,9 +3035,12 @@ const Me = (() => {
         if (res.added.rules) bits.push(res.added.rules + ' 条法则');
         const what = bits.length ? ('新增 ' + bits.join('、')) : '偏好设置已对齐';
         const tail = res.added.hist > 0 ? '；已切到最新恢复的对话' : '';
+        const guardLeft = (typeof Sync.guardedDomains === 'function' ? Sync.guardedDomains() : []).length;
         toast(okp
           ? ('恢复完成：' + what + tail)
-          : ('恢复完成：' + what + '；但回写云端失败：' + (Sync.lastError() || '未知错误')), 7000);
+          : (guardLeft
+            ? ('恢复完成：' + what + '；导入保护仍在（当前码尚未完整合并），备份继续暂停')
+            : ('恢复完成：' + what + '；但回写云端失败：' + (Sync.lastError() || '未知错误'))), 7000);
         $('#modal-code').classList.add('hidden');
         refreshUI();
       } catch (e) {
@@ -2220,8 +3048,16 @@ const Me = (() => {
           ? ('同步码 ' + want + ' 不存在（云端没有这个码）。请核对 12 位码有没有抄错')
           : (e && e.code === 'BAD_CODE')
             ? '同步码格式不对：必须是 12 位，且只含 A–Z 与 2–7（数字 0/1/8/9 不合法）'
-            : e.message;
-        toast('恢复失败：' + m, 7000);
+            : (e && e.code === 'CROSS_CODE')
+                ? e.message
+              : (e && e.code === 'INCOMPLETE')
+              ? '云端没有返回完整读取标志（旧版服务或分片缺失）：为防半份数据覆盖，本次没有合并，备份仍暂停。请更新服务端后再试'
+              : (e && e.code === 'IMPORT_TXN')
+                ? '上次导入/恢复未完成：请先导出备份并在「数据」里确认当前数据，再恢复云端'
+                : (e && e.code === 'READ_ERR')
+                  ? ('云端读取失败：' + e.message + '；本次没有合并，请稍后再试')
+                  : e.message;
+        toast('恢复失败：' + m, 8000);
       }
     });
     $('#me-model').addEventListener('change', (ev) => { State.s.model = ev.target.value; State.save(); Sync.markDirty('settings'); });
@@ -2255,6 +3091,8 @@ const Me = (() => {
     });
     $('#me-export').addEventListener('click', exportBackup);
     $('#me-import').addEventListener('click', () => $('#me-import-file').click());
+    const txnOk = $('#me-import-txn-ok');
+    if (txnOk) txnOk.addEventListener('click', confirmTxn);
     $('#me-import-file').addEventListener('change', async (ev) => {
       const f = ev.target.files && ev.target.files[0];
       ev.target.value = '';
@@ -2263,7 +3101,8 @@ const Me = (() => {
     });
   }
 
-  return { bind, fillSettings, renderCode, refreshModels, fillModelSelect, renderRules, checkApkUpdate };
+  return { bind, fillSettings, renderCode, refreshModels, fillModelSelect, renderRules, checkApkUpdate,
+    importBackup, inspectBackup, renderTxn };
 })();
 
 /* ===== 历史对话面板 ===== */
