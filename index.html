@@ -91,7 +91,7 @@
         <button id="me-backup" class="mini-btn wide">立即备份</button>
         <button id="me-restore" class="mini-btn wide">从云端恢复</button>
       </div>
-      <div class="tip">重装、换机后只要还记得<b>同步口令</b>，输入同一口令即可找回全部数据（对话 / 记忆 / 法则 / 知识库）。没设口令的话，就只能靠抄下来的同步码。</div>
+      <div class="tip">重装、换机后只要还记得<b>同步口令</b>，就能找回<b>已成功备份到云端的内容</b>（对话 / 本机记忆档案 / 法则 / 知识库）；未备份的内容请先「导出备份」留底。没设口令的话，就只能靠抄下来的同步码。独立的长期记忆由云端记忆库按同步码单独保存，不在文件备份里。</div>
     </div>
 
     <div class="card">
@@ -148,6 +148,11 @@
         <div class="row-label">导入备份</div>
         <div class="row-val"><button id="me-import" class="mini-btn">从文件导入</button></div>
         <input id="me-import-file" type="file" accept=".json" hidden>
+      </div>
+      <div class="row hidden" id="me-import-txn-row">
+        <div class="row-label">导入状态</div>
+        <div class="row-val" id="me-import-txn-text">—</div>
+        <button id="me-import-txn-ok" class="mini-btn danger">确认当前数据</button>
       </div>
     </div>
 
@@ -211,7 +216,7 @@
 <div class="modal hidden" id="modal-safety">
   <div class="modal-box">
     <div class="modal-title">先花 10 秒，保住你的数据</div>
-    <div class="tip" style="margin:0 0 12px">对话、记忆、法则、知识库都只存在这台手机里。<b>卸载重装或换手机，它们就没了</b> —— 除非你留下下面任意一样。</div>
+    <div class="tip" style="margin:0 0 12px">对话、法则、知识库和本机记忆档案都存在这台手机上；<b>自动备份开启时</b>，它们会写到云端。卸载重装或换手机后，要靠下面任意一样才能找回<b>已成功备份到云端的内容</b>；未备份的内容请先「导出备份」留底。<b>两样都没留，云端数据也无法找回。</b>独立的长期记忆由云端记忆库按同步码单独保存，不在文件备份里。</div>
     <div class="sf-row">
       <span class="sf-label">同步码</span>
       <b class="mono" id="sf-code">—</b>
