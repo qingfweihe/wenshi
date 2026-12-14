@@ -734,7 +734,7 @@ const Sync = (() => {
     }
     const reader = res.body.getReader();
     const dec = new TextDecoder('utf-8');
-    let buf = '', text = '', model = '', left = null, evErr = null;
+    let buf = '', text = '', think = '', model = '', left = null, evErr = null;
     for (;;) {
       let chunk;
       try { chunk = await reader.read(); }
@@ -752,7 +752,15 @@ const Sync = (() => {
         const s = line.slice(6).trim();
         if (!s) continue;
         let ev = null; try { ev = JSON.parse(s); } catch (e) { continue; }
-        if (ev.type === 'delta' && ev.text) {
+        if (ev.type === 'think' && ev.text) {
+          think += ev.text;
+          if (o.onThink) o.onThink(ev.text);
+        } else if (ev.type === 'think_reset') {
+          think = '';
+          if (o.onThinkReset) o.onThinkReset();
+        } else if (ev.type === 'stage' && ev.text) {
+          if (o.onStage) o.onStage(ev.text);
+        } else if (ev.type === 'delta' && ev.text) {
           text += ev.text;
           if (o.onDelta) o.onDelta(ev.text);
         } else if (ev.type === 'start') {
@@ -770,7 +778,7 @@ const Sync = (() => {
       err.code = evErr.error || 'AI_UPSTREAM';
       throw err;
     }
-    return { text, left, model, partial: !!evErr };
+    return { text, think, left, model, partial: !!evErr };
   }
 
   /* ---- 域数据快照（C 项：按预算装箱，超了如实告知）----
@@ -1952,7 +1960,8 @@ const Chat = (() => {
       if (!typingState) { clearInterval(typingTimer); typingTimer = null; return; }
       typingState.shown = Math.min(len, typingState.shown + per);
       const b = bubbleEl(idx);
-      if (b) b.innerHTML = mdLite(fullText.slice(0, typingState.shown)) + '<span class="caret"></span>';
+      const a = ansEl(b);
+      if (a) a.innerHTML = mdLite(fullText.slice(0, typingState.shown)) + '<span class="caret"></span>';
       // 只在用户本来就贴着底部时才自动跟随，避免打断上翻历史
       const wrap = $('#chat-msgs');
       if (wrap && wrap.scrollHeight - wrap.scrollTop - wrap.clientHeight < 120) wrap.scrollTop = wrap.scrollHeight;
@@ -1960,7 +1969,8 @@ const Chat = (() => {
         clearInterval(typingTimer); typingTimer = null;
         typingState = null;
         const b2 = bubbleEl(idx);
-        if (b2) b2.innerHTML = mdLite(fullText);
+        const a2 = ansEl(b2);
+        if (a2) a2.innerHTML = mdLite(fullText);
         renderMsgs(); // 补上评价条
       }
     }, tick);
@@ -1969,10 +1979,10 @@ const Chat = (() => {
   /* ---- 流式渲染：首块到达时开一个空气泡，之后只改这一个元素的 innerHTML ----
      与打字机的区别：打字机是「已有全文、假装慢慢打」；这里是真实边收边写。
      全量 renderMsgs() 在流式期间不能每条都调（几十次重排会卡），故只原地更新气泡。 */
-  function beginLiveBubble(sid) {
+  function beginLiveBubble(sid, patch) {
     const msgs = Sessions.msgsById(sid);
     if (!msgs) return -1;
-    msgs.push({ role: 'assistant', content: '', ts: now() });
+    msgs.push(Object.assign({ role: 'assistant', content: '', ts: now() }, patch || {}));
     const saved = Sessions.putMsgsById(sid, msgs, HIST_MAX);
     if (!saved) return -1;
     const idx = saved.length - 1;      // 落盘可能截断，取落盘后的真实下标
@@ -1980,13 +1990,75 @@ const Chat = (() => {
     if (Sessions.curId() === sid) renderMsgs();
     return idx;
   }
+  /* 思考过程折叠块：流式时展开（实时滚动），正文开始后自动收起，点标题可再展开。
+     内容只存在本地消息对象里（m.think），发送给模型的历史只取 role/content，不会污染上下文。 */
+  function thinkBlockHtml(m, idx, live) {
+    if (!m || !m.think) return '';
+    const dur = m.thinkMs ? Math.max(1, Math.round(m.thinkMs / 1000)) : 0;
+    const title = live ? '正在思考…' : (dur ? '已思考 · 用时 ' + dur + ' 秒' : '思考过程');
+    return `<div class="think-block${live ? ' live' : ' collapsed'}" data-think="${idx}">
+      <button type="button" class="think-head"><span class="think-dot"></span><span class="think-title">${title}</span><span class="think-arrow">▾</span></button>
+      <div class="think-body">${esc(m.think).replace(/\n/g, '<br>')}</div>
+    </div>`;
+  }
+  function updateLiveThink(sid, idx, text, live) {
+    if (Sessions.curId() !== sid || idx < 0) return;
+    const h = hist();
+    if (h[idx]) h[idx].think = text;
+    const b = bubbleEl(idx);
+    if (!b) return;
+    let blk = b.querySelector('.think-block');
+    if (!blk) {
+      b.insertAdjacentHTML('afterbegin', thinkBlockHtml({ think: text }, idx, true));
+      blk = b.querySelector('.think-block');
+    } else {
+      const body = blk.querySelector('.think-body');
+      if (body) body.innerHTML = esc(text).replace(/\n/g, '<br>');
+    }
+    /* 流式期间强制展开（renderMsgs 默认渲染成收起态，这里纠正） */
+    if (live && blk) {
+      blk.classList.remove('collapsed');
+      blk.classList.add('live');
+      const t = blk.querySelector('.think-title');
+      if (t) t.textContent = '正在思考…';
+    }
+    const wrap = $('#chat-msgs');
+    if (wrap && wrap.scrollHeight - wrap.scrollTop - wrap.clientHeight < 140) wrap.scrollTop = wrap.scrollHeight;
+  }
+  /* 只有思考、没有正文就断流：撤掉那条空回答，避免历史里留下一个空气泡 */
+  function dropLiveIfEmpty(sid, idx) {
+    if (idx < 0) return;
+    const hh = Sessions.msgsById(sid);
+    if (!hh || !hh[idx]) return;
+    if (String(hh[idx].content || '').trim()) return;
+    hh.splice(idx, 1);
+    Sessions.putMsgsById(sid, hh, HIST_MAX);
+    if (Sessions.curId() === sid) renderMsgs();
+  }
+  function collapseLiveThink(sid, idx, ms) {
+    if (Sessions.curId() !== sid) return;
+    const h = hist();
+    if (h[idx]) h[idx].thinkMs = ms;
+    const b = bubbleEl(idx);
+    if (!b) return;
+    const blk = b.querySelector('.think-block');
+    if (!blk) return;
+    blk.classList.add('collapsed');
+    blk.classList.remove('live');
+    const t = blk.querySelector('.think-title');
+    if (t) t.textContent = ms ? '已思考 · 用时 ' + Math.max(1, Math.round(ms / 1000)) + ' 秒' : '思考过程';
+  }
+  const ansEl = (b) => (b ? (b.querySelector('.ans') || b) : null);
   function pushLive(sid, idx, allText) {
     /* 用户切走后不再改当前会话的缓存/DOM；最终仍按 sid 把完整回答写回原会话。 */
     if (Sessions.curId() !== sid || idx < 0) return;
     const h = hist();
     if (h[idx]) h[idx].content = allText;   // 只改缓存，不落盘（避免每条增量都写 localStorage）
     const b = bubbleEl(idx);
-    if (b) b.innerHTML = mdLite(allText) + '<span class="caret"></span>';
+    if (b) {
+      const ans = b.querySelector('.ans');
+      (ans || b).innerHTML = mdLite(allText) + '<span class="caret"></span>';
+    }
     const wrap = $('#chat-msgs');
     /* 只在用户本来就贴着底部时才跟随，避免打断上翻历史（与打字机同策略） */
     if (wrap && wrap.scrollHeight - wrap.scrollTop - wrap.clientHeight < 140) wrap.scrollTop = wrap.scrollHeight;
@@ -2055,26 +2127,38 @@ const Chat = (() => {
           ? mdLite(String(m.content || '').slice(0, typingState.shown)) + '<span class="caret"></span>'
           : mdLite(m.content);
         wrap.insertAdjacentHTML('beforeend', `
-          <div class="msg bot" data-idx="${idx}"><div class="bubble">${content}</div>${fbBarHtml(idx, m)}</div>`);
+          <div class="msg bot" data-idx="${idx}"><div class="bubble">${thinkBlockHtml(m, idx, streamingIdx === idx)}<div class="ans">${content}</div></div>${fbBarHtml(idx, m)}</div>`);
       }
     }
     if (atBottom || sending) wrap.scrollTop = wrap.scrollHeight;
   }
 
-  /* 等待期提示：三个点 + 超时换文案（长问题 pro 模型会等较久） */
+  /* 等待期提示：真实阶段 + 秒数 + 预期时长（旧版只有三个点和一行小字，长问题像死机） */
   let waitLabel = null;
-  function setWaitText(t) { if (waitLabel && waitLabel.el) waitLabel.el.textContent = t; }
+  function renderWait() {
+    if (!waitLabel || !waitLabel.el) return;
+    const sec = Math.round((Date.now() - waitLabel.t0) / 1000);
+    waitLabel.el.textContent = waitLabel.stage + ' · ' + sec + 's';
+    if (waitLabel.hintEl) {
+      waitLabel.hintEl.textContent = sec >= 15
+        ? '还在想，长问题要多琢磨一会儿…'
+        : '复杂问题一般 10~30 秒，问史正在组织答案';
+    }
+  }
+  function setWaitText(t) { if (waitLabel) { waitLabel.stage = String(t || '正在思考…'); renderWait(); } }
   function showTyping() {
     $('#chat-msgs').insertAdjacentHTML('beforeend', `
-      <div class="msg bot" id="msg-typing"><div class="bubble"><span class="typing"><i></i><i></i><i></i></span><span id="typing-label"></span></div></div>`);
+      <div class="msg bot" id="msg-typing"><div class="bubble wait-card">
+        <div class="wait-line"><span class="typing"><i></i><i></i><i></i></span><span id="typing-label">正在理解问题…</span></div>
+        <div class="wait-hint" id="typing-hint">复杂问题一般 10~30 秒，问史正在组织答案</div>
+      </div></div>`);
     $('#chat-msgs').scrollTop = 1e9;
-    const t0 = Date.now();
-    waitLabel = { el: $('#typing-label'), n: 0, timer: setInterval(() => {
-      if (!waitLabel || !waitLabel.el) { clearInterval(waitLabel && waitLabel.timer); return; }
-      const sec = Math.round((Date.now() - t0) / 1000);
-      waitLabel.el.textContent = sec + 's · ' + (sec >= 12 ? '还在想，长问题要多琢磨一会儿…' : '正在思考…');
-    }, 1000) };
-    setWaitText('0s · 正在思考…');
+    waitLabel = {
+      el: $('#typing-label'), hintEl: $('#typing-hint'),
+      stage: '正在理解问题…', t0: Date.now(),
+      timer: setInterval(renderWait, 1000),
+    };
+    renderWait();
   }
   function hideTyping() {
     const t = $('#msg-typing'); if (t) t.remove();
@@ -2281,7 +2365,7 @@ const Chat = (() => {
         if (qs.length) earlier = qs.slice(-10).map(t => '- ' + t).join('\n');
       }
     }
-    let full = '', usedModel = '', leftN = null;
+    let full = '', usedModel = '', leftN = null, thinkText = '', thinkMs = 0, thinkT0 = 0;
     let liveIdx = -1, gotAny = false, streamed = false, finished = false;
     try {
       if (!State.s.syncCode) await Sync.ensureCode();
@@ -2299,13 +2383,36 @@ const Chat = (() => {
         try {
           const r = await Sync.streamChat(payload, {
             signal: stopCtl.signal,
+            onStage: (t) => setWaitText(t),
+            onThink: (piece) => {
+              if (!thinkT0) thinkT0 = Date.now();
+              thinkText += piece;
+              /* 有真实思考内容就立刻开气泡显示，不再让用户盯着三个点 */
+              if (liveIdx < 0) { hideTyping(); liveIdx = beginLiveBubble(sid, { think: thinkText }); }
+              updateLiveThink(sid, liveIdx, thinkText, true);
+            },
+            onThinkReset: () => {
+              thinkText = ''; thinkT0 = 0;
+              if (liveIdx >= 0) {
+                const hh = Sessions.msgsById(sid);
+                if (hh && hh[liveIdx]) hh[liveIdx].think = '';
+                const bb = bubbleEl(liveIdx);
+                const blk = bb && bb.querySelector('.think-block');
+                if (blk) blk.remove();
+              }
+            },
             onDelta: (piece) => {
-              if (!gotAny) { gotAny = true; hideTyping(); liveIdx = beginLiveBubble(sid); }
+              if (!gotAny) {
+                gotAny = true; hideTyping();
+                if (liveIdx < 0) liveIdx = beginLiveBubble(sid);
+                if (thinkText) { thinkMs = thinkT0 ? Date.now() - thinkT0 : 0; collapseLiveThink(sid, liveIdx, thinkMs); }
+              }
               full += piece;
               pushLive(sid, liveIdx, full);
             },
           });
           if (!full) full = r.text || '';
+          if (!thinkText && r.think) thinkText = String(r.think);
           usedModel = r.model || '';
           if (typeof r.left === 'number') leftN = r.left;
           streamed = true; finished = true;
@@ -2330,6 +2437,10 @@ const Chat = (() => {
       }
 
       if (!finished) {
+        /* 可能只流出了思考、正文一个字没到：撤掉空回答，再走非流式兜底 */
+        dropLiveIfEmpty(sid, liveIdx);
+        liveIdx = -1; thinkText = ''; thinkMs = 0; thinkT0 = 0;
+        if (!waitLabel) showTyping();
         const j = await Sync.request('ai.chat', payload, 120000, {
           signal: stopCtl.signal,
           retries: 2,
@@ -2337,6 +2448,7 @@ const Chat = (() => {
         });
         full = j.text || '（空回答）';
         usedModel = j.model || '';
+        if (j.think && !thinkText) thinkText = String(j.think);
         if (typeof j.left === 'number') leftN = j.left;
       }
 
@@ -2346,14 +2458,25 @@ const Chat = (() => {
         endLiveBubble();
         const h2 = Sessions.msgsById(sid);       // 按发起时的会话 id 落盘，不用“当前会话”
         if (h2) {
-          if (h2[liveIdx]) h2[liveIdx].content = full;
-          else h2.push({ role: 'assistant', content: full, ts: now() });
+          if (h2[liveIdx]) {
+            h2[liveIdx].content = full;
+            if (thinkText) {
+              h2[liveIdx].think = thinkText;
+              h2[liveIdx].thinkMs = thinkMs || (thinkT0 ? Date.now() - thinkT0 : 0);
+            }
+          } else {
+            const nm = { role: 'assistant', content: full, ts: now() };
+            if (thinkText) { nm.think = thinkText; nm.thinkMs = 0; }
+            h2.push(nm);
+          }
           Sessions.putMsgsById(sid, h2, HIST_MAX);
         }
         if (Sessions.curId() === sid) renderMsgs();   // 补上流式期间被隐藏的评价条
       } else {
         const h = Sessions.msgsById(sid) || [];
-        h.push({ role: 'assistant', content: full, ts: now() });
+        const nm = { role: 'assistant', content: full, ts: now() };
+        if (thinkText) { nm.think = thinkText; nm.thinkMs = 0; }
+        h.push(nm);
         const saved = Sessions.putMsgsById(sid, h, HIST_MAX);
         if (saved && Sessions.curId() === sid) {
           startTypewriter(saved.length - 1, full);   // 用落盘（含截断）后的真实下标
@@ -2374,6 +2497,8 @@ const Chat = (() => {
       saveLS(LS.meta, mt);
       if (mt.rounds % 20 === 0) reviewNow(true).catch(() => {});
     } catch (e) {
+      dropLiveIfEmpty(sid, liveIdx);
+      liveIdx = -1;
       hideTyping();
       endLiveBubble();
       if (e.abortedByUser) {
@@ -2439,6 +2564,13 @@ const Chat = (() => {
     $('#chat-msgs').addEventListener('click', async (ev) => {
       /* 打字中：点一下立即显示全文 */
       if (typingState) { stopTypewriter(true); return; }
+      /* 思考过程：点标题展开/收起 */
+      const th = ev.target.closest('.think-head');
+      if (th) {
+        const blk = th.closest('.think-block');
+        if (blk) blk.classList.toggle('collapsed');
+        return;
+      }
       const ed = ev.target.closest('[data-edit]');
       if (ed) { startEdit(Number(ed.getAttribute('data-edit'))); return; }
       const good = ev.target.closest('[data-fb="good"]');
